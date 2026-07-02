@@ -102,6 +102,41 @@ void FAsyncDepthSaveTask::DoWork()
     }
 }
 
+void FAsyncDepthEXRSaveTask::DoWork()
+{
+    if (DepthMeters.IsEmpty()) return;
+
+    FImage Image;
+    Image.Init(Size.X, Size.Y, ERawImageFormat::R32F);
+    TArrayView64<float> ImageData = Image.AsR32F();
+
+    if (ImageData.Num() != DepthMeters.Num())
+    {
+        UE_LOG(LogImageProcesser, Error, TEXT("Depth EXR size mismatch: Expected %lld, got %d"),
+            ImageData.Num(), DepthMeters.Num());
+        return;
+    }
+
+    FMemory::Memcpy(ImageData.GetData(), DepthMeters.GetData(), DepthMeters.Num() * sizeof(float));
+
+    IImageWrapperModule& ImageWrapperModule =
+        FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
+
+    TArray64<uint8> CompressedData;
+    if (ImageWrapperModule.CompressImage(CompressedData, EImageFormat::EXR, Image, 100)
+        && CompressedData.Num() > 0)
+    {
+        if (!FFileHelper::SaveArrayToFile(CompressedData, *FilePath))
+        {
+            UE_LOG(LogImageProcesser, Error, TEXT("Failed to save depth EXR to file: %s"), *FilePath);
+        }
+    }
+    else
+    {
+        UE_LOG(LogImageProcesser, Error, TEXT("Failed to compress depth to EXR: %s"), *FilePath);
+    }
+}
+
 void FAsyncMatProps16SaveTask::DoWork()
 {
     if (Pixels.IsEmpty()) return;

@@ -320,13 +320,13 @@ void FImageCompressionTask::CompressDepthData()
         return;
     }
 
-    auto DepthResult =
-        CreateCompressedResult(TEXT("Depth"), TEXT("png"), DataPacket.Data->Timestamp);
-
     if (bBetterVisuals)
     {
         // Turbo colormap over the depth camera's fixed [MinRange, MaxRange]
         // (near = blue, far = red); depth outside the range saturates.
+        auto DepthResult =
+            CreateCompressedResult(TEXT("Depth"), TEXT("png"), DataPacket.Data->Timestamp);
+
         const float MinRange = DepthData->MinRange;
         const float MaxRange = (DepthData->MaxRange > MinRange)
             ? DepthData->MaxRange : MinRange + 1.0f;
@@ -346,32 +346,25 @@ void FImageCompressionTask::CompressDepthData()
         return;
     }
 
-    // Raw 16-bit depth (centimeters) as G16 PNG, far-clamped to the camera's MaxRange.
-    const float MaxRangeCm = (DepthData->MaxRange > 0.f) ? DepthData->MaxRange : 65535.f;
-    TArray<uint16> DepthData16;
-    DepthData16.Reserve(DepthData->DepthData.Num());
-
-    for (const float& DepthPixel : DepthData->DepthData)
-    {
-        const float ClampedCm = FMath::Clamp(DepthPixel, 0.f, MaxRangeCm);
-        uint16 Depth16 = FMath::Clamp(FMath::RoundToInt(ClampedCm), 0, 65535);
-        DepthData16.Add(Depth16);
-    }
+    // Raw single-channel float32 depth in metres (UE scene depth is centimetres) as EXR —
+    // no range clamp, no quantization. Matches the Python read_depth EXR contract.
+    auto DepthResult =
+        CreateCompressedResult(TEXT("Depth"), TEXT("exr"), DataPacket.Data->Timestamp);
 
     IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
 
     FImage DepthImage;
-    DepthImage.Init(DepthData->Width, DepthData->Height, ERawImageFormat::G16);
-    TArrayView64<uint16> DepthImageView = DepthImage.AsG16();
+    DepthImage.Init(DepthData->Width, DepthData->Height, ERawImageFormat::R32F);
+    TArrayView64<float> DepthImageView = DepthImage.AsR32F();
 
-    if (DepthImageView.Num() == DepthData16.Num())
+    if (DepthImageView.Num() == DepthData->DepthData.Num())
     {
-        for (int32 i = 0; i < DepthData16.Num(); ++i)
+        for (int32 i = 0; i < DepthData->DepthData.Num(); ++i)
         {
-            DepthImageView[i] = DepthData16[i];
+            DepthImageView[i] = DepthData->DepthData[i] * 0.01f;
         }
         ImageWrapperModule.CompressImage(DepthResult->CompressedData,
-            EImageFormat::PNG, DepthImage, 100);
+            EImageFormat::EXR, DepthImage, 100);
         CompressedDataQueue.Enqueue(DepthResult);
     }
 }

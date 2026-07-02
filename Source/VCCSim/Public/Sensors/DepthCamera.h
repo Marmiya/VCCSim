@@ -23,6 +23,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Materials/MaterialInterface.h"
 #include "RHIResources.h"
+#include "RHIGPUReadback.h"
 #include "DepthCamera.generated.h"
 
 namespace DepthCameraDefaults
@@ -68,7 +69,7 @@ public:
     virtual UTextureRenderTarget2D* GetRenderTarget() const override { return RenderTarget; }
 
     // For grpc server
-    void AsyncGetDepthImageData(TFunction<void(const TArray<FFloat16Color>&)> Callback);
+    void AsyncGetDepthImageData(TFunction<void(const TArray<float>&)> Callback);
     void AsyncGetPointCloudData(TFunction<void()> Callback);
     
     UFUNCTION(BlueprintCallable, Category = "RGBDCamera")
@@ -89,10 +90,10 @@ protected:
     virtual void SetCaptureComponent() const override;
 
     void ProcessDepthTexture(TFunction<void()> OnComplete);
-    void ProcessDepthTextureParam(TFunction<void(const TArray<FFloat16Color>&)> OnComplete);
+    void ProcessDepthTextureParam(TFunction<void(const TArray<float>&)> OnComplete);
 
-private:    
-    TArray<FFloat16Color> DepthData;
+private:
+    TArray<float> DepthData;
     TArray<FDCPoint> PointCloudData;
 
     template<typename CallbackType>
@@ -109,35 +110,44 @@ void UDepthCameraComponent::ProcessDepthTextureTemplate(CallbackType&& Callback)
         DepthData.SetNumUninitialized(Width * Height);
     }
 
-    struct FReadSurfaceContext
-    {
-        TArray<FFloat16Color>* OutData;
-        FIntRect Rect;
-    } Context { &DepthData, FIntRect(0, 0, Width, Height) };
-
     auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
 
     UTextureRenderTarget2D* RT = RenderTarget;
 
     ENQUEUE_RENDER_COMMAND(ReadDepthSurfaceCommand)(
-        [RT, Context, SharedCallback](FRHICommandListImmediate& RHICmdList)
+        [RT, DataPtr = &DepthData, CaptureWidth = Width, CaptureHeight = Height,
+         SharedCallback](FRHICommandListImmediate& RHICmdList)
         {
             if (!RT) return;
 
             FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
             if (!RTRes) return;
 
-            RHICmdList.ReadSurfaceFloatData(
-                RTRes->GetRenderTargetTexture(),
-                Context.Rect,
-                *Context.OutData,
-                FReadSurfaceDataFlags()
-            );
+            FRHITexture* TextureRHI = RTRes->GetRenderTargetTexture();
+            if (!TextureRHI) return;
+
+            FRHIGPUTextureReadback Readback(TEXT("DepthCameraReadback"));
+            Readback.EnqueueCopy(RHICmdList, TextureRHI);
+            RHICmdList.BlockUntilGPUIdle();
+
+            int32 RowPitchInPixels = CaptureWidth;
+            const void* MappedData = Readback.Lock(RowPitchInPixels);
+            if (MappedData)
+            {
+                const float* Src = static_cast<const float*>(MappedData);
+                float* Dst = DataPtr->GetData();
+                for (int32 Row = 0; Row < CaptureHeight; ++Row)
+                {
+                    FMemory::Memcpy(Dst + Row * CaptureWidth,
+                        Src + Row * RowPitchInPixels, CaptureWidth * sizeof(float));
+                }
+                Readback.Unlock();
+            }
 
             if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
             { (*SharedCallback)(); }
-            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<FFloat16Color>&>)
-            { (*SharedCallback)(*Context.OutData); }
+            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<float>&>)
+            { (*SharedCallback)(*DataPtr); }
         }
     );
 }

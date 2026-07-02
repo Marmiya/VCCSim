@@ -653,14 +653,9 @@ void UVCCSIMDisplayWidget::ProcessCaptureByType(EVCCSimViewType ViewType)
         if (!Camera) return;
         FString FilePath = BaseDir + TEXT("DepthCapture_") + Timestamp + TEXT(".png");
         FIntPoint Size(Camera->Width, Camera->Height);
-        Camera->AsyncGetDepthImageData([FilePath, Size](const TArray<FFloat16Color>& ImageData)
+        Camera->AsyncGetDepthImageData([FilePath, Size](const TArray<float>& ImageData)
         {
-            TArray<float> DepthPixelsFloat;
-            DepthPixelsFloat.SetNum(ImageData.Num());
-            for (int32 i = 0; i < ImageData.Num(); ++i)
-            {
-                DepthPixelsFloat[i] = ImageData[i].R.GetFloat();
-            }
+            TArray<float> DepthPixelsFloat = ImageData;
             (new FAutoDeleteAsyncTask<FAsyncDepthSaveTask>(DepthPixelsFloat, Size, FilePath))
                 ->StartBackgroundTask();
         });

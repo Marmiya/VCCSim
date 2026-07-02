@@ -59,9 +59,9 @@ void UDepthCameraComponent::InitializeRenderTargets()
 {
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
     RenderTarget->InitCustomFormat(Width, Height,
-        PF_FloatRGBA, true);
+        PF_R32_FLOAT, true);
     RenderTarget->bAutoGenerateMips = false;
-    RenderTarget->RenderTargetFormat = RTF_RGBA16f;
+    RenderTarget->RenderTargetFormat = RTF_R32f;
     RenderTarget->UpdateResource();
 }
 
@@ -102,13 +102,13 @@ void UDepthCameraComponent::ProcessDepthTexture(TFunction<void()> OnComplete)
 }
 
 void UDepthCameraComponent::ProcessDepthTextureParam(
-    TFunction<void(const TArray<FFloat16Color>&)> OnComplete)
+    TFunction<void(const TArray<float>&)> OnComplete)
 {
     ProcessDepthTextureTemplate(std::move(OnComplete));
 }
 
 void UDepthCameraComponent::AsyncGetDepthImageData(
-    TFunction<void(const TArray<FFloat16Color>&)> Callback)
+    TFunction<void(const TArray<float>&)> Callback)
 {
     AsyncTask(ENamedThreads::GameThread,
         [this, Callback = MoveTemp(Callback)]() {
@@ -164,7 +164,7 @@ TArray<FDCPoint> UDepthCameraComponent::GeneratePointCloud()
         for (int32 X = 0; X < Width; ++X)
         {
             const int32 Index = Y * Width + X;
-            const float Depth = DepthData[Index].R;
+            const float Depth = DepthData[Index];
 
             if (Depth > MinRange && Depth < MaxRange)
             {

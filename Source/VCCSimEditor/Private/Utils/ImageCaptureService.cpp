@@ -205,25 +205,26 @@ void FImageCaptureService::SaveDepth(AFlashPawn* SelectedFlashPawn, int32 PoseIn
             int32 CameraIndex = Camera->GetSensorIndex();
             if (CameraIndex < 0) CameraIndex = i;
 
-            FString DepthFilename = EnsureChannelDir(InSaveDirectory, TEXT("Depth16")) / FString::Printf(TEXT("Depth16_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
+            FString DepthFilename = EnsureChannelDir(InSaveDirectory, TEXT("Depth")) / FString::Printf(TEXT("Depth_Cam%02d_Pose%03d.exr"), CameraIndex, PoseIndex);
             FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
 
             Camera->AsyncGetDepthImageData(
-                [DepthFilename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FFloat16Color>& ImageData)
+                [DepthFilename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<float>& ImageData)
                 {
-                    TArray<float> DepthValues;
-                    DepthValues.SetNum(ImageData.Num());
+                    // UE scene depth is centimetres; the EXR depth contract (read_depth) is metres.
+                    TArray<float> DepthMeters;
+                    DepthMeters.SetNum(ImageData.Num());
                     for (int32 idx = 0; idx < ImageData.Num(); ++idx)
                     {
-                        DepthValues[idx] = ImageData[idx].R;
+                        DepthMeters[idx] = ImageData[idx] * 0.01f;
                     }
 
                     *JobNum -= 1;
                     (*SaveJobNum)++;
                     Async(EAsyncExecution::ThreadPool,
-                        [DepthValues = MoveTemp(DepthValues), Size, DepthFilename, SaveJobNum]()
+                        [DepthMeters = MoveTemp(DepthMeters), Size, DepthFilename, SaveJobNum]()
                         {
-                            FAsyncDepthSaveTask(DepthValues, Size, DepthFilename).DoWork();
+                            FAsyncDepthEXRSaveTask(DepthMeters, Size, DepthFilename).DoWork();
                             (*SaveJobNum)--;
                         });
                 });
@@ -620,7 +621,7 @@ TArray<bool> FImageCaptureService::ComputeCompletedPoses(
         if (SM->IsUsingRGBLinearCamera() && SM->HasRGBLinearCamera())
             CollectChannelBases<URGBLinearCameraComponent>(Pawn, TEXT("RGBLinear"), TEXT("exr"), Expected);
         if (SM->IsUsingDepthCamera() && SM->HasDepthCamera())
-            CollectChannelBases<UDepthCameraComponent>(Pawn, TEXT("Depth16"), TEXT("png"), Expected);
+            CollectChannelBases<UDepthCameraComponent>(Pawn, TEXT("Depth"), TEXT("exr"), Expected);
         if (SM->IsUsingSegmentationCamera() && SM->HasSegmentationCamera())
             CollectChannelBases<USegCameraComponent>(Pawn, TEXT("Seg"), TEXT("png"), Expected);
         if (!bRgbOnly)

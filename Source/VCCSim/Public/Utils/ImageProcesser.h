@@ -73,6 +73,32 @@ private:
     FString FilePath;
 };
 
+class VCCSIM_API FAsyncDepthEXRSaveTask : public FNonAbandonableTask
+{
+public:
+    FAsyncDepthEXRSaveTask(
+        const TArray<float>& InDepthMeters,
+        FIntPoint InSize,
+        const FString& InFilePath)
+        : DepthMeters(InDepthMeters)
+        , Size(InSize)
+        , FilePath(InFilePath)
+    {}
+
+    void DoWork();
+
+    FORCEINLINE TStatId GetStatId() const
+    {
+        RETURN_QUICK_DECLARE_CYCLE_STAT(FAsyncDepthEXRSaveTask,
+           STATGROUP_ThreadPoolAsyncTasks);
+    }
+
+private:
+    TArray<float> DepthMeters;
+    FIntPoint Size;
+    FString FilePath;
+};
+
 class FAsyncPLYSaveTask : public FNonAbandonableTask
 {
 public:

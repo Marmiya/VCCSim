@@ -768,16 +768,16 @@ void ARecorder::ProcessPendingReadback(const FPendingReadback& PendingData)
                     DepthData->MaxRange = DepthCam->MaxRange;
                 }
                 DepthData->DepthData.SetNumUninitialized(NumPixels);
-                const FFloat16Color* SourceColors = static_cast<const FFloat16Color*>(PixelData);
+                const float* SourceDepth = static_cast<const float*>(PixelData);
 
                 if (bHasPadding)
                 {
                     for (int32 Row = 0; Row < Resolution.Y; ++Row)
                     {
-                        const FFloat16Color* RowSrc = SourceColors + Row * RowPitchInPixels;
+                        const float* RowSrc = SourceDepth + Row * RowPitchInPixels;
                         for (int32 Col = 0; Col < Resolution.X; ++Col)
                         {
-                            DepthData->DepthData[Row * Resolution.X + Col] = RowSrc[Col].R.GetFloat();
+                            DepthData->DepthData[Row * Resolution.X + Col] = RowSrc[Col];
                         }
                     }
                 }
@@ -785,7 +785,7 @@ void ARecorder::ProcessPendingReadback(const FPendingReadback& PendingData)
                 {
                     for (int32 i = 0; i < NumPixels; i++)
                     {
-                        DepthData->DepthData[i] = SourceColors[i].R.GetFloat();
+                        DepthData->DepthData[i] = SourceDepth[i];
                     }
                 }
                 Packet.Data = DepthData;
