@@ -17,985 +17,852 @@
 
 #include "Editor/Panels/VCCSimPanelSelection.h"
 #include "Utils/VCCSimUIHelpers.h"
-#include "Styling/AppStyle.h"
-#include "Styling/CoreStyle.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 #include "Widgets/Views/STableRow.h"
-#include "Widgets/Input/SNumericEntryBox.h"
+
+namespace
+{
+    TSharedRef<SWidget> MakeDoubleWell(
+        TFunction<double()> GetFn,
+        TFunction<void(double)> SetFn,
+        const FString& ToolTip = FString())
+    {
+        TSharedRef<SNumericEntryBox<double>> Box = SNew(SNumericEntryBox<double>)
+            .AllowSpin(false)
+            .MinDesiredValueWidth(40.f)
+            .Font(FVCCSimUIHelpers::FontLabel())
+            .Value_Lambda([GetFn]() { return TOptional<double>(GetFn()); })
+            .OnValueCommitted_Lambda([SetFn](double V, ETextCommit::Type) { SetFn(V); });
+
+        if (!ToolTip.IsEmpty())
+        {
+            Box->SetToolTipText(FText::FromString(ToolTip));
+        }
+        return FVCCSimUIHelpers::CreateWell(Box, FMargin(3.f, 1.f));
+    }
+}
 
 TSharedRef<SWidget> FVCCSimPanelSelection::CreateSelectionPanel()
 {
-    return SNew(SExpandableArea)
-        .InitiallyCollapsed(!bFlashPawnSectionExpanded)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryTop"))
-        .BorderBackgroundColor(FColor(48, 48, 48))
-        .OnAreaExpansionChanged_Lambda([this](bool bIsExpanded)
-        {
-            bFlashPawnSectionExpanded = bIsExpanded;
-        })
-        .HeaderContent()
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("Object Selection"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-            .TransformPolicy(ETextTransformPolicy::ToUpper)
-        ]
-        .BodyContent()
-        [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-            .BorderBackgroundColor(FColor(5, 5, 5, 255))
-            .Padding(FMargin(15, 6))
-            [
-                SNew(SVerticalBox)
+    return SNew(SVerticalBox)
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
+        // Card 1: FlashPawn, Camera Channels & Resolution
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            FVCCSimUIHelpers::CreateCard(
+                TEXT("Camera Rig & Channels"),
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()
                 [
                     CreatePawnSelectPanel()
                 ]
-
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(FMargin(0, 6, 0, 6))
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 8.f))
                 [
                     FVCCSimUIHelpers::CreateSeparator()
                 ]
-
-                +SVerticalBox::Slot()
-                .AutoHeight()
+                + SVerticalBox::Slot().AutoHeight()
                 [
                     CreateCameraSelectPanel()
-                ]
+                ],
+                FVCCSimUIHelpers::CreateStatusBadge(
+                    [this]()
+                    {
+                        const int32 N = GetActiveCameraCount();
+                        return FText::FromString(FString::Printf(TEXT("%d active"), N));
+                    },
+                    [this]()
+                    {
+                        return GetActiveCameraCount() > 0
+                            ? FVCCSimUIHelpers::ColorSuccess()
+                            : FVCCSimUIHelpers::ColorTextMuted();
+                    }))
+        ]
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(FMargin(0, 6, 0, 6))
-                [
-                    FVCCSimUIHelpers::CreateSeparator()
-                ]
+        // Card 2: Target Actors & Bounds
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            FVCCSimUIHelpers::CreateCard(
+                TEXT("Target Actors"),
+                CreateTargetActorListPanel(),
+                FVCCSimUIHelpers::CreateStatusBadge(
+                    [this]()
+                    {
+                        return FText::FromString(FString::Printf(
+                            TEXT("%d / %d"), GetEnabledTargetActorCount(), TargetActorItems.Num()));
+                    },
+                    [this]()
+                    {
+                        return GetEnabledTargetActorCount() > 0
+                            ? FVCCSimUIHelpers::ColorSuccess()
+                            : FVCCSimUIHelpers::ColorTextMuted();
+                    }))
+        ]
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                [
-                    CreateLookAtSelectPanel()
-                ]
+        // Card 3: Manual Ground Actors Override (collapsible)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            CreateGroundActorListPanel()
+        ]
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(FMargin(0, 6, 0, 6))
-                [
-                    FVCCSimUIHelpers::CreateSeparator()
-                ]
+        // Card 4: LookAt Path (collapsible)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            CreateLookAtSelectPanel()
+        ];
+}
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                [
-                    CreateTargetActorListPanel()
-                ]
+// ============================================================================
+// FLASHPAWN SELECTOR
+// ============================================================================
 
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(FMargin(0, 6, 0, 0))
-                [
-                    CreateGroundActorListPanel()
-                ]
+TSharedRef<SWidget> FVCCSimPanelSelection::CreatePawnSelectPanel()
+{
+    return SNew(SHorizontalBox)
+        + SHorizontalBox::Slot()
+        .FillWidth(1.0f)
+        .VAlign(VAlign_Center)
+        .Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateWell(
+                SAssignNew(SelectedFlashPawnText, STextBlock)
+                .Text(FText::FromString(TEXT("None selected")))
+                .Font(FVCCSimUIHelpers::FontMono())
+                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary()),
+                FMargin(7.f, 5.f))
+        ]
+        + SHorizontalBox::Slot()
+        .AutoWidth()
+        .VAlign(VAlign_Center)
+        .Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateToggleChip(
+                TEXT("Pick"),
+                TEXT("Toggle viewport picking mode, then click a FlashPawn actor in the level"),
+                [this]() { return bSelectingFlashPawn; },
+                [this]()
+                {
+                    OnSelectFlashPawnToggleChanged(
+                        bSelectingFlashPawn ? ECheckBoxState::Unchecked : ECheckBoxState::Checked);
+                })
+        ]
+        + SHorizontalBox::Slot()
+        .AutoWidth()
+        .VAlign(VAlign_Center)
+        [
+            FVCCSimUIHelpers::CreateDynamicButton(
+                [this]() { return FText::FromString(bIsWarmedUp ? TEXT("Ready") : TEXT("Warmup")); },
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() { WarmupCameras(); return FReply::Handled(); },
+                [this]() { return SelectedFlashPawn.IsValid(); },
+                TEXT("Initialize and warm up all camera RenderTargets on the selected FlashPawn"),
+                FMargin(8.f, 4.f))
+        ];
+}
+
+// ============================================================================
+// CAMERA CHANNELS, OPTIONS & RESOLUTION
+// ============================================================================
+
+TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraSelectPanel()
+{
+    return SNew(SVerticalBox)
+
+        // Responsive wrapping camera channel chips
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            CreateCameraStatusRow()
+        ]
+
+        // Camera capture options (SSAA 2x + RGB Camera Class)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            SNew(SWrapBox)
+            .UseAllottedSize(true)
+            .InnerSlotPadding(FVector2D(6.f, 5.f))
+
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("SSAA 2x"),
+                    TEXT("Render BaseColor / BaseColorLinear / RGBLinear / MatProps / Normal / Shading at 2x2 "
+                         "and box-downsample to target size (4-spp anti-aliasing). Depth & Seg stay 1-spp."),
+                    [this]() { return bUseCameraSSAA; },
+                    [this]() { ApplyCameraSSAA(!bUseCameraSSAA); },
+                    [this]() { return SelectedFlashPawn.IsValid(); })
+            ]
+
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("RGB Cam Class"),
+                    TEXT("Use URGBCameraComponent SceneCapture instead of direct editor-viewport RGB capture."),
+                    [this]() { return bUseRGBCameraClass; },
+                    [this]()
+                    {
+                        OnUseRGBCameraClassCheckboxChanged(
+                            bUseRGBCameraClass ? ECheckBoxState::Unchecked : ECheckBoxState::Checked);
+                    },
+                    [this]() { return bHasRGBCamera && bUseRGBCamera; })
+            ]
+        ]
+
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            FVCCSimUIHelpers::CreateSeparator()
+        ]
+
+        // Resolution label
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 4.f))
+        [
+            FVCCSimUIHelpers::CreateSectionHeader(TEXT("Capture Resolution"))
+        ]
+
+        // Width x Height + Apply
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 5.f))
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+            [
+                FVCCSimUIHelpers::CreateWell(
+                    SNew(SNumericEntryBox<int32>)
+                    .AllowSpin(false)
+                    .MinDesiredValueWidth(42.f)
+                    .Font(FVCCSimUIHelpers::FontLabel())
+                    .MinValue(64).MaxValue(8192)
+                    .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+                    .Value_Lambda([this]() { return TOptional<int32>(TargetCameraWidth); })
+                    .OnValueChanged_Lambda([this](int32 V) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); })
+                    .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); }),
+                    FMargin(4.f, 1.f))
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(5.f, 0.f))
+            [
+                SNew(STextBlock)
+                .Text(FText::FromString(TEXT("×")))
+                .Font(FVCCSimUIHelpers::FontLabel())
+                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateWell(
+                    SNew(SNumericEntryBox<int32>)
+                    .AllowSpin(false)
+                    .MinDesiredValueWidth(42.f)
+                    .Font(FVCCSimUIHelpers::FontLabel())
+                    .MinValue(64).MaxValue(8192)
+                    .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+                    .Value_Lambda([this]() { return TOptional<int32>(TargetCameraHeight); })
+                    .OnValueChanged_Lambda([this](int32 V) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); })
+                    .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); }),
+                    FMargin(4.f, 1.f))
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Apply"),
+                    FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                    [this]() { return OnApplyCameraResolutionClicked(); },
+                    [this]() { return SelectedFlashPawn.IsValid(); },
+                    TEXT("Apply Width × Height to ALL camera components on the selected FlashPawn and resize their RenderTargets"),
+                    FMargin(10.f, 4.f))
+            ]
+        ]
+
+        // Quick resolution presets (equal width, never clips)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("720p"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { ApplyCameraResolution(1280, 720); return FReply::Handled(); },
+                    [this]() { return SelectedFlashPawn.IsValid(); },
+                    TEXT("One-click apply 1280×720 to all cameras"),
+                    FMargin(6.f, 3.f))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(2.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("1080p"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { ApplyCameraResolution(1920, 1080); return FReply::Handled(); },
+                    [this]() { return SelectedFlashPawn.IsValid(); },
+                    TEXT("One-click apply 1920×1080 to all cameras"),
+                    FMargin(6.f, 3.f))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("2K"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { ApplyCameraResolution(2560, 1440); return FReply::Handled(); },
+                    [this]() { return SelectedFlashPawn.IsValid(); },
+                    TEXT("One-click apply 2560×1440 to all cameras"),
+                    FMargin(6.f, 3.f))
             ]
         ];
 }
+
+TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraStatusRow()
+{
+    auto MakeCamChip = [](
+        const FString& Name,
+        const FString& Tip,
+        TFunction<bool()> HasFn,
+        TFunction<bool()> UseFn,
+        TFunction<void()> ToggleFn) -> TSharedRef<SWidget>
+    {
+        return FVCCSimUIHelpers::CreateToggleChip(
+            Name, Tip, MoveTemp(UseFn), MoveTemp(ToggleFn), nullptr, MoveTemp(HasFn), /*bUseSuccessAccent=*/true);
+    };
+
+    return SNew(SWrapBox)
+        .UseAllottedSize(true)
+        .InnerSlotPadding(FVector2D(5.f, 5.f))
+
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("RGB"), TEXT("sRGB color image (PNG)"),
+                [this]() { return bHasRGBCamera; },
+                [this]() { return bUseRGBCamera; },
+                [this]() { OnRGBCameraCheckboxChanged(bUseRGBCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("Depth"), TEXT("Linear metric depth in meters (EXR)"),
+                [this]() { return bHasDepthCamera; },
+                [this]() { return bUseDepthCamera; },
+                [this]() { OnDepthCameraCheckboxChanged(bUseDepthCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("Seg"), TEXT("Semantic / instance segmentation (PNG)"),
+                [this]() { return bHasSegmentationCamera; },
+                [this]() { return bUseSegmentationCamera; },
+                [this]() { OnSegmentationCameraCheckboxChanged(bUseSegmentationCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("Normal"), TEXT("World-space surface normal (EXR)"),
+                [this]() { return bHasNormalCamera; },
+                [this]() { return bUseNormalCamera; },
+                [this]() { OnNormalCameraCheckboxChanged(bUseNormalCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("BaseColor"), TEXT("sRGB G-Buffer albedo (PNG)"),
+                [this]() { return bHasBaseColorCamera; },
+                [this]() { return bUseBaseColorCamera; },
+                [this]() { OnBaseColorCameraCheckboxChanged(bUseBaseColorCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("MatProps"), TEXT("16-bit Metallic / Specular / Roughness (PNG)"),
+                [this]() { return bHasMaterialPropertiesCamera; },
+                [this]() { return bUseMaterialPropertiesCamera; },
+                [this]() { OnMaterialPropertiesCameraCheckboxChanged(bUseMaterialPropertiesCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("RGBLin"), TEXT("Linear HDR RGB (EXR)"),
+                [this]() { return bHasRGBLinearCamera; },
+                [this]() { return bUseRGBLinearCamera; },
+                [this]() { OnRGBLinearCameraCheckboxChanged(bUseRGBLinearCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("BaseColLin"), TEXT("Linear G-Buffer albedo (EXR)"),
+                [this]() { return bHasBaseColorLinearCamera; },
+                [this]() { return bUseBaseColorLinearCamera; },
+                [this]() { OnBaseColorLinearCameraCheckboxChanged(bUseBaseColorLinearCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ]
+        + SWrapBox::Slot()
+        [
+            MakeCamChip(TEXT("Shading"), TEXT("sRGB diffuse illumination with DiffuseScale (PNG)"),
+                [this]() { return bHasShadingCamera; },
+                [this]() { return bUseShadingCamera; },
+                [this]() { OnShadingCameraCheckboxChanged(bUseShadingCamera ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); })
+        ];
+}
+
+// ============================================================================
+// TARGET ACTORS & BOUNDS
+// ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelSelection::CreateTargetActorListPanel()
 {
     return SNew(SVerticalBox)
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(STextBlock)
-        .Text(FText::FromString("Target Actors:"))
-        .ToolTipText(FText::FromString(
-            "Shared target list used by path generation and GT material export. "
-            "Uncheck an entry to keep it in the list but skip it for the next task."))
-        .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-        .ColorAndOpacity(FColor(233, 233, 233))
-    ]
+        // Bounds & building-detection filters
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            CreateBoundsSelectPanel()
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 2, 0, 0))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        // Target actors scroll list
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            SNew(SButton)
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text_Lambda([this]() { return FText::FromString(
-                HighlightActor.IsValid() ? TEXT("Hide Highlight") : TEXT("Highlight")); })
-            .ToolTipText(FText::FromString(TEXT(
-                "Toggle boxes around every list actor: green = enabled structure, brown = enabled "
-                "ground/terrain, gray = disabled; thick cyan = detected building (gets an orbit); plus "
-                "red boxes for in-box mesh actors not in the list. Click again to hide.")))
-            .IsEnabled_Lambda([this]() { return TargetActorItems.Num() > 0 || HighlightActor.IsValid(); })
-            .OnClicked_Lambda([this]() { return OnHighlightTargetsClicked(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(4, 0, 0, 0))
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text_Lambda([this]() { return FText::FromString(
-                HiddenUnmatchedActors.Num() > 0 ? TEXT("Show Unmatched") : TEXT("Hide Unmatched")); })
-            .ToolTipText(FText::FromString(TEXT(
-                "Debug aid: temporarily hide every enabled actor that ended up GREEN in the highlight — "
-                "non-ground actors not merged into any building. What stays visible is the matched "
-                "buildings (and ground). Click again to restore.")))
-            .IsEnabled_Lambda([this]() { return TargetActorItems.Num() > 0 || HiddenUnmatchedActors.Num() > 0; })
-            .OnClicked_Lambda([this]() { return OnHideUnmatchedActorsClicked(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(4, 0, 0, 0))
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text_Lambda([this]() { return FText::FromString(
-                HiddenGroundActors.Num() > 0 ? TEXT("Show Ground") : TEXT("Hide Ground")); })
-            .ToolTipText(FText::FromString(TEXT(
-                "Debug aid for building detection: temporarily hide every enabled list actor classified "
-                "as ground (same test as Generate Poses). What stays visible is exactly the structure set "
-                "DetectBuildings clusters — a street still visible between two buildings is a piece NOT "
-                "recognised as ground that bridges them into one building. Click again to restore.")))
-            .IsEnabled_Lambda([this]() { return TargetActorItems.Num() > 0 || HiddenGroundActors.Num() > 0; })
-            .OnClicked_Lambda([this]() { return OnHideGroundActorsClicked(); })
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 2, 0, 0))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text(FText::FromString(TEXT("Recompute")))
-            .ToolTipText(FText::FromString(TEXT(
-                "Force building detection to recompute, ignoring the cache. Use after a change the cache "
-                "signature does not track — scaling an actor, or editing a mesh's collision/geometry "
-                "without moving it. Refreshes the highlight if it is currently shown.")))
-            .OnClicked_Lambda([this]() { return OnForceRecomputeClicked(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(8, 0, 4, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Connect gap (cm):")))
-            .ToolTipText(FText::FromString(TEXT(
-                "Two structure pieces are merged into one building only if their oriented boxes come "
-                "within this distance of touching. Larger = pieces modelled with gaps still merge "
-                "(fewer, bigger buildings); smaller = only near-touching pieces merge (road-side props "
-                "stay separate). Shared by Highlight Targets and Generate Poses.")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(SNumericEntryBox<double>)
-            .AllowSpin(false)
-            .MinDesiredValueWidth(46.f)
-            .Value_Lambda([this]() { return TOptional<double>((double)ConnectGap); })
-            .OnValueCommitted_Lambda([this](double V, ETextCommit::Type)
-            {
-                ConnectGap = FMath::Max(0.f, (float)V);
-                SaveTargetActorsToConfig();
-            })
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 4))
-    [
-        CreateBoundsSelectPanel()
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    [
-        SNew(SBox)
-        .HeightOverride(90.f)
-        [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-            .BorderBackgroundColor(FColor(10, 10, 10, 255))
-            .Padding(2)
+            SNew(SBox)
+            .HeightOverride(112.f)
             [
-                SAssignNew(TargetActorListView, SListView<TSharedPtr<FVCCSimTargetActorItem>>)
-                .ListItemsSource(&TargetActorItems)
-                .SelectionMode(ESelectionMode::None)
-                .OnGenerateRow_Lambda([this](TSharedPtr<FVCCSimTargetActorItem> Item,
-                    const TSharedRef<STableViewBase>& Owner) -> TSharedRef<ITableRow>
-                {
-                    return SNew(STableRow<TSharedPtr<FVCCSimTargetActorItem>>, Owner)
-                    [
-                        SNew(SHorizontalBox)
-                        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(2, 0, 4, 0))
+                FVCCSimUIHelpers::CreateWell(
+                    SAssignNew(TargetActorListView, SListView<TSharedPtr<FVCCSimTargetActorItem>>)
+                    .ListItemsSource(&TargetActorItems)
+                    .SelectionMode(ESelectionMode::None)
+                    .OnGenerateRow_Lambda([this](TSharedPtr<FVCCSimTargetActorItem> Item,
+                        const TSharedRef<STableViewBase>& Owner) -> TSharedRef<ITableRow>
+                    {
+                        return SNew(STableRow<TSharedPtr<FVCCSimTargetActorItem>>, Owner)
                         [
-                            SNew(SCheckBox)
-                            .ToolTipText(FText::FromString(TEXT("Process this actor in the next task")))
-                            .IsChecked_Lambda([Item]()
-                            {
-                                return (Item.IsValid() && Item->bEnabled)
-                                    ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
-                            })
-                            .OnCheckStateChanged_Lambda([this, Item](ECheckBoxState NewState)
-                            {
-                                if (Item.IsValid())
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(2.f, 1.f, 5.f, 1.f))
+                            [
+                                SNew(SCheckBox)
+                                .ToolTipText(FText::FromString(TEXT("Include this actor in path generation and GT export")))
+                                .IsChecked_Lambda([Item]()
                                 {
-                                    Item->bEnabled = (NewState == ECheckBoxState::Checked);
-                                    SaveTargetActorsToConfig();
-                                }
-                            })
-                        ]
-                        +SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(2, 0))
-                        [
-                            SNew(STextBlock)
-                            .Text(FText::FromString(Item.IsValid() ? Item->Label : FString()))
-                            .ColorAndOpacity_Lambda([Item]()
-                            {
-                                return (Item.IsValid() && Item->bEnabled)
-                                    ? FLinearColor(0.8f, 0.9f, 0.8f)
-                                    : FLinearColor(0.45f, 0.45f, 0.45f);
-                            })
-                            .Font(FCoreStyle::GetDefaultFontStyle("Mono", 8))
-                        ]
-                        +SHorizontalBox::Slot().AutoWidth()
-                        [
-                            SNew(SButton)
-                            .ButtonStyle(FAppStyle::Get(), "FlatButton.Danger")
-                            .ContentPadding(FMargin(4, 1))
-                            .Text(FText::FromString(TEXT("×")))
-                            .OnClicked_Lambda([this, Item]() -> FReply
-                            {
-                                if (Item.IsValid())
+                                    return (Item.IsValid() && Item->bEnabled)
+                                        ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                                })
+                                .OnCheckStateChanged_Lambda([this, Item](ECheckBoxState NewState)
                                 {
-                                    TargetActorItems.Remove(Item);
-                                    if (TargetActorListView.IsValid())
-                                        TargetActorListView->RequestListRefresh();
-                                    SaveTargetActorsToConfig();
-                                }
-                                return FReply::Handled();
-                            })
-                        ]
-                    ];
-                })
+                                    if (Item.IsValid())
+                                    {
+                                        Item->bEnabled = (NewState == ECheckBoxState::Checked);
+                                        SaveTargetActorsToConfig();
+                                    }
+                                })
+                            ]
+                            + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(2.f, 0.f))
+                            [
+                                SNew(STextBlock)
+                                .Text(FText::FromString(Item.IsValid() ? Item->Label : FString()))
+                                .ColorAndOpacity_Lambda([Item]()
+                                {
+                                    return FSlateColor((Item.IsValid() && Item->bEnabled)
+                                        ? FVCCSimUIHelpers::ColorTextPrimary()
+                                        : FVCCSimUIHelpers::ColorTextMuted());
+                                })
+                                .Font(FVCCSimUIHelpers::FontMono())
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                            [
+                                SNew(SButton)
+                                .ButtonStyle(&FVCCSimUIHelpers::GetGhostButtonStyle())
+                                .ContentPadding(FMargin(5.f, 1.f))
+                                .OnClicked_Lambda([this, Item]() -> FReply
+                                {
+                                    if (Item.IsValid())
+                                    {
+                                        TargetActorItems.Remove(Item);
+                                        if (TargetActorListView.IsValid())
+                                            TargetActorListView->RequestListRefresh();
+                                        SaveTargetActorsToConfig();
+                                    }
+                                    return FReply::Handled();
+                                })
+                                [
+                                    SNew(STextBlock)
+                                    .Text(FText::FromString(TEXT("×")))
+                                    .Font(FVCCSimUIHelpers::FontButton())
+                                    .ColorAndOpacity(FVCCSimUIHelpers::ColorDanger())
+                                ]
+                            ]
+                        ];
+                    }),
+                    FMargin(3.f))
             ]
         ]
-    ];
+
+        // Debug inspection & level utilities (auto-wrapping toolbar)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            SNew(SWrapBox)
+            .UseAllottedSize(true)
+            .InnerSlotPadding(FVector2D(5.f, 5.f))
+
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateDynamicButton(
+                    [this]() { return FText::FromString(HighlightActor.IsValid() ? TEXT("Hide Boxes") : TEXT("Highlight")); },
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnHighlightTargetsClicked(); },
+                    [this]() { return TargetActorItems.Num() > 0 || HighlightActor.IsValid(); },
+                    TEXT("Toggle debug boxes: building colors = detected buildings, green = unmatched structure, "
+                         "brown = ground, gray = disabled, red = in-box unlisted exportable mesh"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateDynamicButton(
+                    [this]() { return FText::FromString(HiddenUnmatchedActors.Num() > 0 ? TEXT("Show Unmatched") : TEXT("Hide Unmatched")); },
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnHideUnmatchedActorsClicked(); },
+                    [this]() { return TargetActorItems.Num() > 0 || HiddenUnmatchedActors.Num() > 0; },
+                    TEXT("Temporarily hide green (unmatched non-ground) actors to inspect detected buildings"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateDynamicButton(
+                    [this]() { return FText::FromString(HiddenGroundActors.Num() > 0 ? TEXT("Show Ground") : TEXT("Hide Ground")); },
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnHideGroundActorsClicked(); },
+                    [this]() { return TargetActorItems.Num() > 0 || HiddenGroundActors.Num() > 0; },
+                    TEXT("Temporarily hide ground-classified actors to verify building clustering"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Recompute"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnForceRecomputeClicked(); },
+                    nullptr,
+                    TEXT("Invalidate building-detection cache and refresh highlight if active"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Fix Labels"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnFixDuplicateLabelsClicked(); },
+                    nullptr,
+                    TEXT("Rename actors sharing duplicate labels so target selection and GT export resolve every actor uniquely"),
+                    FMargin(8.f, 4.f))
+            ]
+        ];
 }
 
 TSharedRef<SWidget> FVCCSimPanelSelection::CreateBoundsSelectPanel()
 {
-    auto CoordBox = [](TFunction<double()> Get, TFunction<void(double)> Set) -> TSharedRef<SWidget>
+    auto AxisHeader = [](const FString& Axis, const FLinearColor& Color) -> TSharedRef<SWidget>
     {
-        return SNew(SNumericEntryBox<double>)
-            .AllowSpin(false)
-            .MinDesiredValueWidth(46.f)
-            .Value_Lambda([Get]() { return TOptional<double>(Get()); })
-            .OnValueCommitted_Lambda([Set](double V, ETextCommit::Type) { Set(V); });
+        return SNew(STextBlock)
+            .Text(FText::FromString(Axis))
+            .Justification(ETextJustify::Center)
+            .Font(FVCCSimUIHelpers::FontSubHeader())
+            .ColorAndOpacity(Color);
     };
 
-    auto LabeledRow = [](const FString& Name,
+    auto LabeledTriplet = [](const FString& RowLabel,
         TSharedRef<SWidget> X, TSharedRef<SWidget> Y, TSharedRef<SWidget> Z) -> TSharedRef<SWidget>
     {
         return SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(Name))
-            .MinDesiredWidth(28)
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1, 0)) [ X ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1, 0)) [ Y ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1, 0)) [ Z ];
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+            [
+                SNew(STextBlock)
+                .Text(FText::FromString(RowLabel))
+                .MinDesiredWidth(26.f)
+                .Font(FVCCSimUIHelpers::FontMicroLabel())
+                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextSecondary())
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 3.f, 0.f)) [ X ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1.5f, 0.f))          [ Y ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(3.f, 0.f, 0.f, 0.f)) [ Z ];
     };
 
     return SNew(SVerticalBox)
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 2))
-    [
-        SNew(STextBlock)
-        .Text(FText::FromString(TEXT("Add by Bounding Box (UE cm):")))
-        .ToolTipText(FText::FromString(TEXT(
-            "Add every mesh actor whose bounds CENTRE falls inside this world-space box (a corner merely "
-            "clipping the box does not count).")))
-        .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-        .ColorAndOpacity(FColor(233, 233, 233))
-    ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 2.f))
+        [
+            FVCCSimUIHelpers::CreateSectionHeader(TEXT("Bounding Box (UE cm)"))
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 1, 0, 0))
-    [
-        LabeledRow(TEXT(""),
-            SNew(STextBlock).Text(FText::FromString(TEXT("X"))).Justification(ETextJustify::Center)
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont")).ColorAndOpacity(FColor(160, 160, 160)),
-            SNew(STextBlock).Text(FText::FromString(TEXT("Y"))).Justification(ETextJustify::Center)
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont")).ColorAndOpacity(FColor(160, 160, 160)),
-            SNew(STextBlock).Text(FText::FromString(TEXT("Z"))).Justification(ETextJustify::Center)
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont")).ColorAndOpacity(FColor(160, 160, 160)))
-    ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 1.f, 0.f, 2.f))
+        [
+            LabeledTriplet(TEXT(""),
+                AxisHeader(TEXT("X"), FVCCSimUIHelpers::ColorDanger()),
+                AxisHeader(TEXT("Y"), FVCCSimUIHelpers::ColorSuccess()),
+                AxisHeader(TEXT("Z"), FVCCSimUIHelpers::ColorAccent()))
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 1))
-    [
-        LabeledRow(TEXT("Min"),
-            CoordBox([this]() { return BoundsMin.X; }, [this](double V) { BoundsMin.X = V; SaveTargetActorsToConfig(); }),
-            CoordBox([this]() { return BoundsMin.Y; }, [this](double V) { BoundsMin.Y = V; SaveTargetActorsToConfig(); }),
-            CoordBox([this]() { return BoundsMin.Z; }, [this](double V) { BoundsMin.Z = V; SaveTargetActorsToConfig(); }))
-    ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 3.f))
+        [
+            LabeledTriplet(TEXT("Min"),
+                MakeDoubleWell([this]() { return BoundsMin.X; }, [this](double V) { BoundsMin.X = V; SaveTargetActorsToConfig(); }),
+                MakeDoubleWell([this]() { return BoundsMin.Y; }, [this](double V) { BoundsMin.Y = V; SaveTargetActorsToConfig(); }),
+                MakeDoubleWell([this]() { return BoundsMin.Z; }, [this](double V) { BoundsMin.Z = V; SaveTargetActorsToConfig(); }))
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 1))
-    [
-        LabeledRow(TEXT("Max"),
-            CoordBox([this]() { return BoundsMax.X; }, [this](double V) { BoundsMax.X = V; SaveTargetActorsToConfig(); }),
-            CoordBox([this]() { return BoundsMax.Y; }, [this](double V) { BoundsMax.Y = V; SaveTargetActorsToConfig(); }),
-            CoordBox([this]() { return BoundsMax.Z; }, [this](double V) { BoundsMax.Z = V; SaveTargetActorsToConfig(); }))
-    ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            LabeledTriplet(TEXT("Max"),
+                MakeDoubleWell([this]() { return BoundsMax.X; }, [this](double V) { BoundsMax.X = V; SaveTargetActorsToConfig(); }),
+                MakeDoubleWell([this]() { return BoundsMax.Y; }, [this](double V) { BoundsMax.Y = V; SaveTargetActorsToConfig(); }),
+                MakeDoubleWell([this]() { return BoundsMax.Z; }, [this](double V) { BoundsMax.Z = V; SaveTargetActorsToConfig(); }))
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 3, 0, 1))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 6, 0))
+        // Building detection parameters (3 compact micro-fields)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Min building H/W (m):")))
-            .ToolTipText(FText::FromString(TEXT(
-                "A clustered target gets a facade orbit only if it is at least this tall (H) and this "
-                "wide (W). Smaller things and large-flat ground are still surveyed, just not orbited.")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateLabeledField(
+                    TEXT("Min H (m)"),
+                    MakeDoubleWell(
+                        [this]() { return MinBuildingHeight / 100.0; },
+                        [this](double V) { MinBuildingHeight = FMath::Max(0.f, (float)(V * 100.0)); SaveTargetActorsToConfig(); }),
+                    TEXT("Minimum cluster height (meters) to qualify as a building for facade orbits"))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(2.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateLabeledField(
+                    TEXT("Min W (m)"),
+                    MakeDoubleWell(
+                        [this]() { return MinBuildingFootprint / 100.0; },
+                        [this](double V) { MinBuildingFootprint = FMath::Max(0.f, (float)(V * 100.0)); SaveTargetActorsToConfig(); }),
+                    TEXT("Minimum cluster footprint width (meters) to qualify as a building"))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateLabeledField(
+                    TEXT("Gap (cm)"),
+                    MakeDoubleWell(
+                        [this]() { return (double)ConnectGap; },
+                        [this](double V) { ConnectGap = FMath::Max(0.f, (float)V); SaveTargetActorsToConfig(); }),
+                    TEXT("Max OBB gap (cm) to merge adjacent structure pieces into one building"))
+            ]
         ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1, 0))
-        [
-            CoordBox([this]() { return MinBuildingHeight / 100.0; },
-                     [this](double V) { MinBuildingHeight = FMath::Max(0.f, (float)(V * 100.0)); SaveTargetActorsToConfig(); })
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1, 0))
-        [
-            CoordBox([this]() { return MinBuildingFootprint / 100.0; },
-                     [this](double V) { MinBuildingFootprint = FMath::Max(0.f, (float)(V * 100.0)); SaveTargetActorsToConfig(); })
-        ]
-    ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 1, 0, 0))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
+        // Add / Clear actions
+        + SVerticalBox::Slot()
+        .AutoHeight()
         [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text(FText::FromString(TEXT("+ Add Selected Actors")))
-            .ToolTipText(FText::FromString(TEXT("Add the actors currently selected in the viewport")))
-            .OnClicked_Lambda([this]() { return OnAddTargetActorsClicked(); })
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-        [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text(FText::FromString(TEXT("+ Add Actors In Bounds")))
-            .ToolTipText(FText::FromString(TEXT("Add every mesh actor inside the box to the target list (only our own capture pawns are skipped)")))
-            .OnClicked_Lambda([this]() { return OnAddTargetActorsInBoundsClicked(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth()
-        [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Danger")
-            .ContentPadding(FMargin(5, 2))
-            .Text(FText::FromString(TEXT("Clear All")))
-            .OnClicked_Lambda([this]() -> FReply
-            {
-                TargetActorItems.Empty();
-                if (TargetActorListView.IsValid())
-                    TargetActorListView->RequestListRefresh();
-                SaveTargetActorsToConfig();
-                return FReply::Handled();
-            })
-        ]
-    ];
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("+ Selected"),
+                    FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                    [this]() { return OnAddTargetActorsClicked(); },
+                    nullptr,
+                    TEXT("Add actors currently selected in the viewport"),
+                    FMargin(6.f, 4.f))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("+ In Bounds"),
+                    FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                    [this]() { return OnAddTargetActorsInBoundsClicked(); },
+                    nullptr,
+                    TEXT("Add every mesh actor whose bounds center falls inside the world-space bounding box"),
+                    FMargin(6.f, 4.f))
+            ]
+            + SHorizontalBox::Slot().AutoWidth()
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Clear"),
+                    FVCCSimUIHelpers::GetDangerButtonStyle(),
+                    [this]() -> FReply
+                    {
+                        TargetActorItems.Empty();
+                        if (TargetActorListView.IsValid())
+                            TargetActorListView->RequestListRefresh();
+                        SaveTargetActorsToConfig();
+                        return FReply::Handled();
+                    },
+                    [this]() { return TargetActorItems.Num() > 0; },
+                    TEXT("Clear all target actors from the list"),
+                    FMargin(8.f, 4.f))
+            ]
+        ];
 }
+
+// ============================================================================
+// MANUAL GROUND ACTORS (COLLAPSIBLE CARD)
+// ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelSelection::CreateGroundActorListPanel()
 {
-    return SNew(SExpandableArea)
-        .InitiallyCollapsed(!bGroundActorSectionExpanded)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(FColor(40, 40, 40))
-        .OnAreaExpansionChanged_Lambda([this](bool bIsExpanded) { bGroundActorSectionExpanded = bIsExpanded; })
-        .HeaderContent()
+    return FVCCSimUIHelpers::CreateCollapsibleCard(
+        TEXT("Ground Actors (Manual Override)"),
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 6.f))
         [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Ground Actors (manual override)")))
-            .ToolTipText(FText::FromString(TEXT(
-                "Actors listed here are forced to count as ground: dropped from building detection (so they "
-                "never bridge two buildings) but still surveyed/captured. Use it for ground the automatic "
-                "test misses — jagged or small-triangle tiles, or stepped surfaces with large height steps.")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        .BodyContent()
-        [
-            SNew(SVerticalBox)
-
-            +SVerticalBox::Slot()
-            .AutoHeight()
-            .Padding(FMargin(0, 2, 0, 2))
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
             [
-                SNew(SHorizontalBox)
-                +SHorizontalBox::Slot().FillWidth(1.f)
-                [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-                    .ContentPadding(FMargin(5, 2))
-                    .Text(FText::FromString(TEXT("+ Add Selected Actors")))
-                    .ToolTipText(FText::FromString(TEXT("Mark the viewport-selected actors as ground")))
-                    .OnClicked_Lambda([this]() { return OnAddGroundActorsClicked(); })
-                ]
-                +SHorizontalBox::Slot().AutoWidth().Padding(FMargin(4, 0, 0, 0))
-                [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "FlatButton.Danger")
-                    .ContentPadding(FMargin(5, 2))
-                    .Text(FText::FromString(TEXT("Clear All")))
-                    .OnClicked_Lambda([this]() -> FReply
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("+ Add Selected as Ground"),
+                    FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                    [this]() { return OnAddGroundActorsClicked(); },
+                    nullptr,
+                    TEXT("Force viewport-selected actors to count as ground (excluded from building detection & Skip Ground survey)"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SHorizontalBox::Slot().AutoWidth()
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Clear"),
+                    FVCCSimUIHelpers::GetDangerButtonStyle(),
+                    [this]() -> FReply
                     {
                         GroundActorItems.Empty();
                         if (GroundActorListView.IsValid())
                             GroundActorListView->RequestListRefresh();
                         SaveTargetActorsToConfig();
                         return FReply::Handled();
-                    })
-                ]
+                    },
+                    [this]() { return GroundActorItems.Num() > 0; },
+                    TEXT("Clear all manual ground overrides"),
+                    FMargin(8.f, 4.f))
             ]
-
-            +SVerticalBox::Slot()
-            .AutoHeight()
+        ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            SNew(SBox)
+            .HeightOverride(76.f)
             [
-                SNew(SBox)
-                .HeightOverride(70.f)
-                [
-                    SNew(SBorder)
-                    .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                    .BorderBackgroundColor(FColor(10, 10, 10, 255))
-                    .Padding(2)
-                    [
-                        SAssignNew(GroundActorListView, SListView<TSharedPtr<FString>>)
-                        .ListItemsSource(&GroundActorItems)
-                        .SelectionMode(ESelectionMode::None)
-                        .OnGenerateRow_Lambda([this](TSharedPtr<FString> Item,
-                            const TSharedRef<STableViewBase>& Owner) -> TSharedRef<ITableRow>
-                        {
-                            return SNew(STableRow<TSharedPtr<FString>>, Owner)
+                FVCCSimUIHelpers::CreateWell(
+                    SAssignNew(GroundActorListView, SListView<TSharedPtr<FString>>)
+                    .ListItemsSource(&GroundActorItems)
+                    .SelectionMode(ESelectionMode::None)
+                    .OnGenerateRow_Lambda([this](TSharedPtr<FString> Item,
+                        const TSharedRef<STableViewBase>& Owner) -> TSharedRef<ITableRow>
+                    {
+                        return SNew(STableRow<TSharedPtr<FString>>, Owner)
+                        [
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(4.f, 1.f))
                             [
-                                SNew(SHorizontalBox)
-                                +SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(2, 0))
+                                SNew(STextBlock)
+                                .Text(FText::FromString(Item.IsValid() ? *Item : FString()))
+                                .ColorAndOpacity(FVCCSimUIHelpers::ColorAmber())
+                                .Font(FVCCSimUIHelpers::FontMono())
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                            [
+                                SNew(SButton)
+                                .ButtonStyle(&FVCCSimUIHelpers::GetGhostButtonStyle())
+                                .ContentPadding(FMargin(5.f, 1.f))
+                                .OnClicked_Lambda([this, Item]() -> FReply
+                                {
+                                    if (Item.IsValid())
+                                    {
+                                        GroundActorItems.Remove(Item);
+                                        if (GroundActorListView.IsValid())
+                                            GroundActorListView->RequestListRefresh();
+                                        SaveTargetActorsToConfig();
+                                    }
+                                    return FReply::Handled();
+                                })
                                 [
                                     SNew(STextBlock)
-                                    .Text(FText::FromString(Item.IsValid() ? *Item : FString()))
-                                    .ColorAndOpacity(FLinearColor(0.85f, 0.7f, 0.45f))
-                                    .Font(FCoreStyle::GetDefaultFontStyle("Mono", 8))
-                                ]
-                                +SHorizontalBox::Slot().AutoWidth()
-                                [
-                                    SNew(SButton)
-                                    .ButtonStyle(FAppStyle::Get(), "FlatButton.Danger")
-                                    .ContentPadding(FMargin(4, 1))
                                     .Text(FText::FromString(TEXT("×")))
-                                    .OnClicked_Lambda([this, Item]() -> FReply
-                                    {
-                                        if (Item.IsValid())
-                                        {
-                                            GroundActorItems.Remove(Item);
-                                            if (GroundActorListView.IsValid())
-                                                GroundActorListView->RequestListRefresh();
-                                            SaveTargetActorsToConfig();
-                                        }
-                                        return FReply::Handled();
-                                    })
+                                    .Font(FVCCSimUIHelpers::FontButton())
+                                    .ColorAndOpacity(FVCCSimUIHelpers::ColorDanger())
                                 ]
-                            ];
-                        })
-                    ]
-                ]
+                            ]
+                        ];
+                    }),
+                    FMargin(3.f))
             ]
-        ];
-}
-
-TSharedRef<SWidget> FVCCSimPanelSelection::CreatePawnSelectPanel()
-{
-    return SNew(SVerticalBox)
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 8, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("Current"))
-            .MinDesiredWidth(80)
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot()
-        .FillWidth(1.0f)
-        [
-            SNew(SBorder)
-            .Padding(4)
-            [
-                SAssignNew(SelectedFlashPawnText, STextBlock)
-                .Text(FText::FromString("None selected"))
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-                .ColorAndOpacity(FColor(233, 233, 233))
-            ]
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(8, 0, 4, 0))
-        [
-            SAssignNew(SelectFlashPawnToggle, SCheckBox)
-            .IsChecked(bSelectingFlashPawn ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
-            .OnCheckStateChanged(this, &FVCCSimPanelSelection::OnSelectFlashPawnToggleChanged)
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("Click to select"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-    ];
-}
-
-TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraSelectPanel()
-{
-    return SNew(SVerticalBox)
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 8))
-    [
-        SNew(SVerticalBox)
-        +SVerticalBox::Slot()
-        .AutoHeight()
-        .Padding(FMargin(0, 4, 0, 4))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("Available & Active Cameras:"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SVerticalBox::Slot()
-        .AutoHeight()
-        [
-            CreateCameraStatusRow()
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 8, 0, 8))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(16, 0, 4, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("RGB Camera:"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 12, 0))
-        [
-            SNew(SCheckBox)
-            .IsChecked_Lambda([this]() { return bUseRGBCameraClass ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged(this, &FVCCSimPanelSelection::OnUseRGBCameraClassCheckboxChanged)
-            .IsEnabled_Lambda([this]() { return bHasRGBCamera && bUseRGBCamera; })
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 4, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("SSAA 2x:")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 12, 0))
-        [
-            SNew(SCheckBox)
-            .ToolTipText(FText::FromString(TEXT(
-                "Render BaseColor / BaseColorLinear / RGBLinear / MatProps / Normal / Shading at 2x2 resolution "
-                "and box-downsample to target size (true 4-spp anti-aliasing for G-Buffer / SceneCapture channels). "
-                "Depth and Segmentation stay 1-spp.")))
-            .IsChecked_Lambda([this]() { return bUseCameraSSAA ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged(this, &FVCCSimPanelSelection::OnCameraSSAACheckboxChanged)
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        [
-            SNew(SButton)
-            .Text_Lambda([this]()
+        ],
+        bGroundActorSectionExpanded,
+        FVCCSimUIHelpers::CreateStatusBadge(
+            [this]() { return FText::FromString(FString::Printf(TEXT("%d forced"), GroundActorItems.Num())); },
+            [this]()
             {
-                return FText::FromString(bIsWarmedUp ? "Cams Ready" : "Warmup Cams");
-            })
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .OnClicked_Lambda([this]()
-            {
-                WarmupCameras();
-                return FReply::Handled();
-            })
-        ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(8, 0, 0, 0))
-        [
-            SNew(SButton)
-            .Text(FText::FromString(TEXT("Fix Duplicate Labels")))
-            .ToolTipText(FText::FromString(TEXT(
-                "Rename actors that share a label so every label is unique (e.g. ..._System12 / "
-                "..._System12_1). The selection, path generation and GT export all resolve actors by "
-                "label, so duplicates silently drop all but one. Modifies the scene — save afterwards.")))
-            .OnClicked_Lambda([this]() { return OnFixDuplicateLabelsClicked(); })
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(16, 0, 6, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Resolution:")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(SNumericEntryBox<int32>)
-            .AllowSpin(false)
-            .MinDesiredValueWidth(48.f)
-            .MinValue(64).MaxValue(8192)
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .Value_Lambda([this]() { return TOptional<int32>(TargetCameraWidth); })
-            .OnValueChanged_Lambda([this](int32 V) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); })
-            .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(4, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("×")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(180, 180, 180))
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
-        [
-            SNew(SNumericEntryBox<int32>)
-            .AllowSpin(false)
-            .MinDesiredValueWidth(48.f)
-            .MinValue(64).MaxValue(8192)
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .Value_Lambda([this]() { return TOptional<int32>(TargetCameraHeight); })
-            .OnValueChanged_Lambda([this](int32 V) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); })
-            .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
-        [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-            .ContentPadding(FMargin(6, 2))
-            .Text(FText::FromString(TEXT("Apply")))
-            .ToolTipText(FText::FromString(TEXT(
-                "Apply this Width × Height to ALL camera components (RGB / RGBLinear / Depth / Seg / "
-                "Normal / BaseColor / BaseColorLinear / MatProps) on the selected FlashPawn and resize "
-                "their RenderTargets.")))
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .OnClicked_Lambda([this]() { return OnApplyCameraResolutionClicked(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 3, 0))
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(4, 2))
-            .Text(FText::FromString(TEXT("720p")))
-            .ToolTipText(FText::FromString(TEXT("One-click apply 1280×720 to all cameras on the selected FlashPawn")))
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .OnClicked_Lambda([this]() { ApplyCameraResolution(1280, 720); return FReply::Handled(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 3, 0))
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(4, 2))
-            .Text(FText::FromString(TEXT("1080p")))
-            .ToolTipText(FText::FromString(TEXT("One-click apply 1920×1080 to all cameras on the selected FlashPawn")))
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .OnClicked_Lambda([this]() { ApplyCameraResolution(1920, 1080); return FReply::Handled(); })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(SButton)
-            .ContentPadding(FMargin(4, 2))
-            .Text(FText::FromString(TEXT("2K")))
-            .ToolTipText(FText::FromString(TEXT("One-click apply 2560×1440 to all cameras on the selected FlashPawn")))
-            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
-            .OnClicked_Lambda([this]() { ApplyCameraResolution(2560, 1440); return FReply::Handled(); })
-        ]
-    ];
+                return GroundActorItems.Num() > 0
+                    ? FVCCSimUIHelpers::ColorAmber()
+                    : FVCCSimUIHelpers::ColorTextMuted();
+            }));
 }
+
+// ============================================================================
+// LOOKAT PATH (COLLAPSIBLE CARD)
+// ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelSelection::CreateLookAtSelectPanel()
 {
-    return SNew(SVerticalBox)
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(STextBlock)
-        .Text(FText::FromString("LookAt Path:"))
-        .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-        .ColorAndOpacity(FColor(233, 233, 233))
-    ]
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 4))
-    [
+    return FVCCSimUIHelpers::CreateCollapsibleCard(
+        TEXT("LookAt Path"),
         SNew(SHorizontalBox)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0, 0, 8, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString("Current"))
-            .MinDesiredWidth(80)
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-        +SHorizontalBox::Slot()
+        + SHorizontalBox::Slot()
         .FillWidth(1.0f)
+        .VAlign(VAlign_Center)
+        .Padding(FMargin(0.f, 0.f, 6.f, 0.f))
         [
-            SNew(SBorder)
-            .Padding(4)
-            [
+            FVCCSimUIHelpers::CreateWell(
                 SAssignNew(SelectedLookAtText, STextBlock)
-                .Text(FText::FromString("None selected"))
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-                .ColorAndOpacity(FColor(233, 233, 233))
-            ]
+                .Text(FText::FromString(TEXT("None selected")))
+                .Font(FVCCSimUIHelpers::FontMono())
+                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary()),
+                FMargin(7.f, 5.f))
         ]
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(8, 0, 4, 0))
-        [
-            SAssignNew(SelectLookAtToggle, SCheckBox)
-            .IsChecked(bSelectingLookAtPath ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
-            .OnCheckStateChanged(this, &FVCCSimPanelSelection::OnSelectLookAtToggleChanged)
-        ]
-        +SHorizontalBox::Slot()
+        + SHorizontalBox::Slot()
         .AutoWidth()
         .VAlign(VAlign_Center)
         [
-            SNew(STextBlock)
-            .Text(FText::FromString("Click to select"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-        ]
-    ];
-}
-
-TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraStatusRow()
-{
-    return SNew(SHorizontalBox)
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(0, 0, 2, 0))
-    [
-        CreateCameraStatusBox("RGB",
-            [this]() { return bHasRGBCamera; },
-            [this]() { return bUseRGBCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnRGBCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("Depth",
-            [this]() { return bHasDepthCamera; },
-            [this]() { return bUseDepthCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnDepthCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("Segment",
-            [this]() { return bHasSegmentationCamera; },
-            [this]() { return bUseSegmentationCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnSegmentationCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("Normal",
-            [this]() { return bHasNormalCamera; },
-            [this]() { return bUseNormalCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnNormalCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("BaseColor",
-            [this]() { return bHasBaseColorCamera; },
-            [this]() { return bUseBaseColorCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnBaseColorCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("MatProps",
-            [this]() { return bHasMaterialPropertiesCamera; },
-            [this]() { return bUseMaterialPropertiesCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnMaterialPropertiesCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("RGBLinear",
-            [this]() { return bHasRGBLinearCamera; },
-            [this]() { return bUseRGBLinearCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnRGBLinearCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 2, 0))
-    [
-        CreateCameraStatusBox("BaseColorLin",
-            [this]() { return bHasBaseColorLinearCamera; },
-            [this]() { return bUseBaseColorLinearCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnBaseColorLinearCameraCheckboxChanged(NewState); })
-    ]
-
-    +SHorizontalBox::Slot()
-    .MaxWidth(100)
-    .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 0, 0))
-    [
-        CreateCameraStatusBox("Shading",
-            [this]() { return bHasShadingCamera; },
-            [this]() { return bUseShadingCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
-            [this](ECheckBoxState NewState) { OnShadingCameraCheckboxChanged(NewState); })
-    ];
-}
-
-TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraStatusBox(
-    const FString& CameraName,
-    TFunction<bool()> HasCameraFunc,
-    TFunction<ECheckBoxState()> IsCheckedFunc,
-    TFunction<void(ECheckBoxState)> OnStateChangedFunc)
-{
-    return SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(FColor(5, 5, 5, 255))
-        .Padding(FMargin(4, 2))
-        [
-            SNew(SVerticalBox)
-            +SVerticalBox::Slot()
-            .AutoHeight()
-            .HAlign(HAlign_Center)
-            [
-                SNew(STextBlock)
-                .Text(FText::FromString(CameraName))
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-                .ColorAndOpacity_Lambda([HasCameraFunc]() {
-                    return HasCameraFunc() ? FColor(233, 233, 233) : FColor(120, 120, 120);
+            FVCCSimUIHelpers::CreateToggleChip(
+                TEXT("Pick"),
+                TEXT("Toggle viewport picking mode, then click a VCCSimLookAtPath actor in the level"),
+                [this]() { return bSelectingLookAtPath; },
+                [this]()
+                {
+                    OnSelectLookAtToggleChanged(
+                        bSelectingLookAtPath ? ECheckBoxState::Unchecked : ECheckBoxState::Checked);
                 })
-            ]
-            +SVerticalBox::Slot()
-            .AutoHeight()
-            .HAlign(HAlign_Center)
-            .Padding(FMargin(0, 2, 0, 0))
-            [
-                SNew(SCheckBox)
-                .IsEnabled_Lambda([HasCameraFunc]() { return HasCameraFunc(); })
-                .IsChecked_Lambda([IsCheckedFunc]() { return IsCheckedFunc(); })
-                .ForegroundColor_Lambda([HasCameraFunc]() {
-                    return HasCameraFunc() ? FSlateColor(FColor(0, 200, 0)) : FSlateColor(FColor(200, 0, 0));
-                })
-                .OnCheckStateChanged_Lambda([OnStateChangedFunc](ECheckBoxState NewState) {
-                    OnStateChangedFunc(NewState);
-                })
-            ]
-        ];
+        ],
+        bLookAtSectionExpanded,
+        FVCCSimUIHelpers::CreateStatusBadge(
+            [this]()
+            {
+                return FText::FromString(SelectedLookAtPath.IsValid() ? TEXT("Linked") : TEXT("Optional"));
+            },
+            [this]()
+            {
+                return SelectedLookAtPath.IsValid()
+                    ? FVCCSimUIHelpers::ColorAccent()
+                    : FVCCSimUIHelpers::ColorTextMuted();
+            }));
 }

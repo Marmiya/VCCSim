@@ -135,6 +135,16 @@ public:
     /** Check if any camera is both available and active */
     bool HasAnyActiveCamera() const;
 
+    /** Count of cameras currently both available on FlashPawn and enabled */
+    int32 GetActiveCameraCount() const;
+
+    /** Count of enabled target actors in the list */
+    int32 GetEnabledTargetActorCount() const;
+
+    /** Staged / active target capture resolution */
+    int32 GetTargetCameraWidth() const { return TargetCameraWidth; }
+    int32 GetTargetCameraHeight() const { return TargetCameraHeight; }
+
     /** Check if RGB capture should use RGBCamera class instead of screenshot */
     bool ShouldUseRGBCameraClass() const { return bUseRGBCameraClass; }
 
@@ -174,16 +184,8 @@ private:
     /** Create the coordinate bounding-box selection sub-panel */
     TSharedRef<SWidget> CreateBoundsSelectPanel();
 
-    /** Create camera status row showing available cameras */
+    /** Create camera channel toggle chips */
     TSharedRef<SWidget> CreateCameraStatusRow();
-    
-    /** Create individual camera status box */
-    TSharedRef<SWidget> CreateCameraStatusBox(
-        const FString& CameraName,
-        TFunction<bool()> HasCameraFunc,
-        TFunction<ECheckBoxState()> IsCheckedFunc,
-        TFunction<void(ECheckBoxState)> OnStateChangedFunc
-    );
     
     
     // ============================================================================
@@ -280,6 +282,7 @@ private:
     TSharedPtr<SListView<TSharedPtr<FString>>> GroundActorListView;
     TArray<TSharedPtr<FString>> GroundActorItems;
     bool bGroundActorSectionExpanded = false;
+    bool bLookAtSectionExpanded = false;
     
     // ============================================================================
     // SELECTION STATE

@@ -59,6 +59,7 @@ public:
 
     // External access for main panel
     bool IsAutoCaptureInProgress() const { return bAutoCaptureInProgress; }
+    bool IsDatasetCaptureInProgress() const { return bDatasetCaptureInProgress; }
     bool IsPathVisualized() const { return bPathVisualized; }
     void UpdatePathNeedsUpdate(bool bNeedsUpdate) { bPathNeedsUpdate = bNeedsUpdate; }
 
@@ -277,6 +278,8 @@ private:
     FString SaveDirectory;
     
     bool bPathImageCaptureSectionExpanded = false;
+    bool bPathGenSectionExpanded = true;
+    bool bPosePreviewSectionExpanded = true;
 
     // ============================================================================
     // DATASET CONFIGURATION / LIGHTING SCHEDULE / DATASET CAPTURE STATE

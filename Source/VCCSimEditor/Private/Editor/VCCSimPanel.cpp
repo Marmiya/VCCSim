@@ -12,7 +12,7 @@
  * GNU Affero General Public License for more details.
  *
  * You should have received a copy of the GNU Affero General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "Editor/VCCSimPanel.h"
@@ -22,47 +22,46 @@
 #include "Editor/Panels/VCCSimPanelPathImageCapture.h"
 #include "Editor/Panels/VCCSimPanelSceneAnalysis.h"
 #include "Editor/UnrealEd/Public/Selection.h"
+#include "Pawns/FlashPawn.h"
 #include "Utils/VCCSimConfigManager.h"
+#include "Misc/Paths.h"
+#include "Styling/AppStyle.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
+#include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVCCSimEditor, Log, All);
 
-// ============================================================================
-// CONSTRUCTOR & DESTRUCTOR
-// ============================================================================
-
 SVCCSimPanel::~SVCCSimPanel()
 {
-    // Save panel state before cleanup
     SavePanelState();
 
-    // Unregister from selection events
     if (GEditor && GEditor->GetSelectedActors())
     {
         GEditor->GetSelectedActors()->SelectionChangedEvent.RemoveAll(this);
     }
-    
-    // Clean up PathImageCapture manager
+
     if (PathImageCaptureManager.IsValid())
     {
         PathImageCaptureManager->Cleanup();
         PathImageCaptureManager.Reset();
     }
-
-    // Clean up Scene Analysis manager
     if (SceneAnalysisManager.IsValid())
     {
         SceneAnalysisManager->Cleanup();
         SceneAnalysisManager.Reset();
     }
-
-    // Clean up Point Cloud manager
     if (PointCloudManager.IsValid())
     {
         PointCloudManager->Cleanup();
         PointCloudManager.Reset();
     }
-    
-    // Clean up Selection manager
     if (SelectionManager.IsValid())
     {
         SelectionManager->Cleanup();
@@ -70,63 +69,43 @@ SVCCSimPanel::~SVCCSimPanel()
     }
 }
 
-// ============================================================================
-// MAIN CONSTRUCTION
-// ============================================================================
-
 void SVCCSimPanel::Construct(const FArguments& InArgs)
 {
-    // Register for selection change events
-    if (USelection* Selection = GEditor->GetSelectedActors())
+    if (GEditor && GEditor->GetSelectedActors())
     {
-        Selection->SelectionChangedEvent.AddSP(
-            SharedThis(this), 
-            &SVCCSimPanel::OnSelectionChanged
-        );
+        GEditor->GetSelectedActors()->SelectionChangedEvent.AddSP(
+            SharedThis(this), &SVCCSimPanel::OnSelectionChanged);
     }
-    
-    // Load logo images
+
     LoadLogoImages();
-    
-    // Initialize Point Cloud manager
+
     PointCloudManager = MakeShared<FVCCSimPanelPointCloud>();
     PointCloudManager->Initialize();
-    
-    // Initialize Selection manager
+
     SelectionManager = MakeShared<FVCCSimPanelSelection>();
     SelectionManager->Initialize();
-    
-    // Initialize PathImageCapture manager
+
     PathImageCaptureManager = MakeShared<FVCCSimPanelPathImageCapture>();
     PathImageCaptureManager->Initialize();
     PathImageCaptureManager->SetSelectionManager(SelectionManager);
-    
-    // Initialize Scene Analysis manager
+
     SceneAnalysisManager = MakeShared<FVCCSimPanelSceneAnalysis>();
     SceneAnalysisManager->Initialize(SelectionManager);
 
-    // Load panel state BEFORE creating UI widgets
     LoadPanelState();
-
-    // Create the main widget layout
     CreateMainLayout();
 
-    // Refresh actor list views / text boxes now that widgets exist (LoadPanelState ran before
-    // widget creation, so SetText-based fields would not have taken effect the first time).
     if (SelectionManager.IsValid())
         SelectionManager->LoadFromConfigManager();
     if (PathImageCaptureManager.IsValid())
         PathImageCaptureManager->LoadFromConfigManager();
 
-    // Auto-select FlashPawn and LookAtPath if available in the scene (after UI is created)
     if (SelectionManager.IsValid())
     {
         SelectionManager->AutoSelectFlashPawn();
         SelectionManager->AutoSelectLookAtPath();
     }
 
-    // Autosave: persist panel parameters shortly after any change instead of
-    // only on panel teardown (the config manager skips writes when unchanged).
     RegisterActiveTimer(5.f, FWidgetActiveTimerDelegate::CreateSP(
         this, &SVCCSimPanel::AutoSavePanelState));
 }
@@ -137,218 +116,386 @@ EActiveTimerReturnType SVCCSimPanel::AutoSavePanelState(double, float)
     return EActiveTimerReturnType::Continue;
 }
 
-
 void SVCCSimPanel::OnSelectionChanged(UObject* Object)
 {
-    // Delegate to Selection Manager
-    if (SelectionManager.IsValid())
+    if (!SelectionManager.IsValid() || !GEditor) return;
+
+    USelection* Selection = GEditor->GetSelectedActors();
+    if (Selection && Selection->Num() > 0)
     {
-        USelection* Selection = GEditor->GetSelectedActors();
-        if (Selection && Selection->Num() > 0)
+        if (AActor* Actor = Cast<AActor>(Selection->GetSelectedObject(0)))
         {
-            AActor* Actor = Cast<AActor>(Selection->GetSelectedObject(0));
-            if (Actor)
-            {
-                SelectionManager->HandleActorSelection(Actor);
-            }
+            SelectionManager->HandleActorSelection(Actor);
         }
-        return;
     }
 }
 
 void SVCCSimPanel::LoadLogoImages()
 {
-    FString PluginDir = FPaths::Combine(FPaths::ProjectPluginsDir(), TEXT("VCCSim"));
-    FString VCCLogoPath = FPaths::Combine(PluginDir, TEXT("image/Logo/vcc.png"));
-    FString SZULogoPath = FPaths::Combine(PluginDir, TEXT("image/Logo/szu.png"));
-    
-    // Create dynamic brushes if files exist
+    const FString PluginDir = FPaths::Combine(FPaths::ProjectPluginsDir(), TEXT("VCCSim"));
+    const FString VCCLogoPath = FPaths::Combine(PluginDir, TEXT("image/Logo/vcc.png"));
+
     if (FPaths::FileExists(VCCLogoPath))
     {
         VCCLogoBrush = MakeShareable(new FSlateDynamicImageBrush(
-            FName(*VCCLogoPath), 
-            FVector2D(65, 65),
-            FColor(255, 255, 255, 255)));
-    }
-
-    if (FPaths::FileExists(SZULogoPath))
-    {
-        float SZUWidth = 80 * (272.0f / 80.0f);
-        SZULogoBrush = MakeShareable(new FSlateDynamicImageBrush(
-            FName(*SZULogoPath), 
-            FVector2D(SZUWidth, 80),
+            FName(*VCCLogoPath),
+            FVector2D(34, 34),
             FColor(255, 255, 255, 255)));
     }
 }
 
 void SVCCSimPanel::CreateMainLayout()
 {
+    TSharedRef<SWidget> ToolsContent = SNew(SVerticalBox)
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            SceneAnalysisManager.IsValid()
+                ? SceneAnalysisManager->CreateSceneAnalysisPanel()
+                : SNew(STextBlock).Text(FText::FromString(TEXT("Scene Analysis Manager not initialized")))
+        ]
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            PointCloudManager.IsValid()
+                ? PointCloudManager->CreatePointCloudPanel()
+                : SNew(STextBlock).Text(FText::FromString(TEXT("Point Cloud Manager not initialized")))
+        ];
+
     ChildSlot
     [
         SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryTop"))
+        .BorderImage(FVCCSimUIHelpers::GetCanvasBrush())
         .Padding(0)
         [
-            SNew(SScrollBox)
-            .ScrollBarAlwaysVisible(false)
-            .AllowOverscroll(EAllowOverscroll::No)
-            .ScrollBarThickness(FVector2D(8.0f, 8.0f))
-            + SScrollBox::Slot()
+            SNew(SVerticalBox)
+
+            // Persistent compact brand header
+            + SVerticalBox::Slot()
+            .AutoHeight()
             [
-                SNew(SVerticalBox)
-                
-                // Logo panel
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(0)
+                CreateHeaderBar()
+            ]
+
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            [
+                FVCCSimUIHelpers::CreateSeparator()
+            ]
+
+            // Live rig summary strip + segmented navigation
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(FMargin(10.f, 8.f, 10.f, 4.f))
+            [
+                CreateStatusStrip()
+            ]
+
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(FMargin(10.f, 4.f, 10.f, 6.f))
+            [
+                CreateSegmentedNavBar()
+            ]
+
+            // Active tab viewport
+            + SVerticalBox::Slot()
+            .FillHeight(1.0f)
+            [
+                SNew(SWidgetSwitcher)
+                .WidgetIndex_Lambda([this]() { return ActiveTabIndex; })
+
+                // Tab 0: Setup (Pawn, Cameras & Resolution, Targets, Ground, LookAt)
+                + SWidgetSwitcher::Slot()
                 [
-                    CreateLogoPanel()
-                ]
-                
-                // Selection section (Flash Pawn, Camera, Target Object)
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                [
-                    SelectionManager.IsValid() ? SelectionManager->CreateSelectionPanel() : 
-                    SNew(STextBlock).Text(FText::FromString("Selection Manager not initialized"))
-                ]
-                
-                // Path Configuration & Image Capture panel
-                +SVerticalBox::Slot()
-                .AutoHeight()
-                [
-                    PathImageCaptureManager.IsValid() ? PathImageCaptureManager->CreatePathImageCapturePanel() : 
-                    SNew(STextBlock).Text(FText::FromString("PathImageCapture Manager not initialized"))
+                    WrapInScrollTab(
+                        SelectionManager.IsValid()
+                            ? SelectionManager->CreateSelectionPanel()
+                            : SNew(STextBlock).Text(FText::FromString(TEXT("Selection Manager not initialized"))))
                 ]
 
-                // Scene analysis panel
-                +SVerticalBox::Slot()
-                .AutoHeight()
+                // Tab 1: Capture (Path, Pose Preview, Lighting, Dataset Capture)
+                + SWidgetSwitcher::Slot()
                 [
-                    CreateSceneAnalysisPanel()
+                    WrapInScrollTab(
+                        PathImageCaptureManager.IsValid()
+                            ? PathImageCaptureManager->CreatePathImageCapturePanel()
+                            : SNew(STextBlock).Text(FText::FromString(TEXT("PathImageCapture Manager not initialized"))))
                 ]
 
-                // Point Cloud panel
-                +SVerticalBox::Slot()
-                .AutoHeight()
+                // Tab 2: Tools (Scene Analysis & Point Cloud)
+                + SWidgetSwitcher::Slot()
                 [
-                    CreatePointCloudPanel()
+                    WrapInScrollTab(ToolsContent)
                 ]
             ]
         ]
     ];
 }
 
-// ============================================================================
-// UI STYLING HELPERS
-// ============================================================================
-
-
-TSharedRef<SWidget> SVCCSimPanel::CreateLogoPanel()
+TSharedRef<SWidget> SVCCSimPanel::WrapInScrollTab(TSharedRef<SWidget> Content)
 {
-    return FVCCSimUIHelpers::CreateSectionContent(
-        SNew(SHorizontalBox)
-        
-        // VCC Logo (left)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .Padding(8, 0, 0, 0)
-        .HAlign(HAlign_Left)
-        .VAlign(VAlign_Center)
+    return SNew(SScrollBox)
+        .ScrollBarAlwaysVisible(false)
+        .AllowOverscroll(EAllowOverscroll::No)
+        .ScrollBarThickness(FVector2D(6.0f, 6.0f))
+        + SScrollBox::Slot()
+        .Padding(FMargin(10.f, 2.f, 10.f, 12.f))
         [
-            SNew(SImage)
-            .Image_Lambda([this]() {
-                return VCCLogoBrush.IsValid() ? VCCLogoBrush.Get() :
-                FAppStyle::GetBrush("NoBrush");
-            })
-        ]
-        
-        // Spacer to push logos to the edges
-        +SHorizontalBox::Slot()
-        .FillWidth(1.0f)
-        [
-            SNew(SSpacer)
-        ]
-        
-        // SZU Logo (right)
-        +SHorizontalBox::Slot()
-        .AutoWidth()
-        .HAlign(HAlign_Right)
-        .VAlign(VAlign_Center)
-        [
-            SNew(SImage)
-            .Image_Lambda([this]() {
-                return SZULogoBrush.IsValid() ? SZULogoBrush.Get() :
-                FAppStyle::GetBrush("NoBrush");
-            })
-        ]
-    );
+            Content
+        ];
 }
 
-// ============================================================================
-// UI PANEL CREATION
-// ============================================================================
-
-TSharedRef<SWidget> SVCCSimPanel::CreateSceneAnalysisPanel()
+TSharedRef<SWidget> SVCCSimPanel::CreateHeaderBar()
 {
-    if (SceneAnalysisManager.IsValid())
-    {
-        return SceneAnalysisManager->CreateSceneAnalysisPanel();
-    }
-    else
+    return SNew(SBorder)
+        .BorderImage(FVCCSimUIHelpers::GetHeaderBrush())
+        .Padding(FMargin(12.f, 8.f))
+        [
+            SNew(SHorizontalBox)
+
+            + SHorizontalBox::Slot()
+            .AutoWidth()
+            .VAlign(VAlign_Center)
+            .Padding(FMargin(0.f, 0.f, 9.f, 0.f))
+            [
+                SNew(SBox)
+                .WidthOverride(34.f)
+                .HeightOverride(34.f)
+                [
+                    SNew(SImage)
+                    .Image_Lambda([this]()
+                    {
+                        return VCCLogoBrush.IsValid() ? VCCLogoBrush.Get() : FAppStyle::GetBrush("NoBrush");
+                    })
+                ]
+            ]
+
+            + SHorizontalBox::Slot()
+            .FillWidth(1.0f)
+            .VAlign(VAlign_Center)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("VCCSim")))
+                        .Font(FVCCSimUIHelpers::FontTitle())
+                        .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary())
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(6.f, 0.f, 0.f, 0.f))
+                    [
+                        SNew(SBorder)
+                        .BorderImage(FVCCSimUIHelpers::GetPillAccentBrush())
+                        .Padding(FMargin(5.f, 1.f))
+                        [
+                            SNew(STextBlock)
+                            .Text(FText::FromString(TEXT("STUDIO")))
+                            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 6.8f))
+                            .ColorAndOpacity(FVCCSimUIHelpers::ColorAccent())
+                        ]
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(FMargin(0.f, 1.f, 0.f, 0.f))
+                [
+                    SNew(STextBlock)
+                    .Text(FText::FromString(TEXT("Visual Computing · SZU")))
+                    .Font(FVCCSimUIHelpers::FontMicroLabel())
+                    .ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+                ]
+            ]
+
+            + SHorizontalBox::Slot()
+            .AutoWidth()
+            .VAlign(VAlign_Center)
+            .Padding(FMargin(6.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateStatusBadge(
+                    [this]() -> FText
+                    {
+                        if (PathImageCaptureManager.IsValid() &&
+                            (PathImageCaptureManager->IsAutoCaptureInProgress() ||
+                             PathImageCaptureManager->IsDatasetCaptureInProgress()))
+                        {
+                            return FText::FromString(TEXT("Capturing"));
+                        }
+                        if (SelectionManager.IsValid() && SelectionManager->GetSelectedFlashPawn().IsValid())
+                        {
+                            return SelectionManager->HasAnyActiveCamera()
+                                ? FText::FromString(TEXT("Ready"))
+                                : FText::FromString(TEXT("No Cam"));
+                        }
+                        return FText::FromString(TEXT("No Pawn"));
+                    },
+                    [this]() -> FLinearColor
+                    {
+                        if (PathImageCaptureManager.IsValid() &&
+                            (PathImageCaptureManager->IsAutoCaptureInProgress() ||
+                             PathImageCaptureManager->IsDatasetCaptureInProgress()))
+                        {
+                            return FVCCSimUIHelpers::ColorAccent();
+                        }
+                        if (SelectionManager.IsValid() &&
+                            SelectionManager->GetSelectedFlashPawn().IsValid() &&
+                            SelectionManager->HasAnyActiveCamera())
+                        {
+                            return FVCCSimUIHelpers::ColorSuccess();
+                        }
+                        return FVCCSimUIHelpers::ColorAmber();
+                    })
+            ]
+        ];
+}
+
+TSharedRef<SWidget> SVCCSimPanel::CreateStatusStrip()
+{
+    auto MakeStatItem = [](TFunction<FText()> TextFn, FLinearColor Color) -> TSharedRef<SWidget>
     {
         return SNew(STextBlock)
-            .Text(FText::FromString("Scene Analysis Manager not initialized"));
-    }
-}
+            .Text_Lambda([TextFn]() { return TextFn(); })
+            .Font(FVCCSimUIHelpers::FontMono())
+            .ColorAndOpacity(Color);
+    };
 
-TSharedRef<SWidget> SVCCSimPanel::CreatePointCloudPanel()
-{
-    if (PointCloudManager.IsValid())
-    {
-        return PointCloudManager->CreatePointCloudPanel();
-    }
-    else
+    auto MakeDot = []() -> TSharedRef<SWidget>
     {
         return SNew(STextBlock)
-            .Text(FText::FromString("Point Cloud Manager not initialized"));
-    }
-}
+            .Text(FText::FromString(TEXT("·")))
+            .Font(FVCCSimUIHelpers::FontMono())
+            .ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted());
+    };
 
-// ============================================================================
-// UI HELPER WIDGETS
-// ============================================================================
+    return FVCCSimUIHelpers::CreateWell(
+        SNew(SWrapBox)
+        .UseAllottedSize(true)
+        .InnerSlotPadding(FVector2D(6.f, 2.f))
 
-
-template<typename T>
-TSharedRef<SWidget> SVCCSimPanel::CreateNumericPropertyRow(
-    const FString& Label,
-    TSharedPtr<SNumericEntryBox<T>>& SpinBox,
-    TOptional<T>& Value,
-    T MinValue,
-    T DeltaValue)
-{
-    return FVCCSimUIHelpers::CreatePropertyRow(
-        Label,
-        SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(FColor(5,5, 5, 255))
-        .Padding(4, 0)
+        + SWrapBox::Slot()
         [
-            SAssignNew(SpinBox, SNumericEntryBox<T>)
-            .Value_Lambda([&Value]() { return Value; })
-            .MinValue(MinValue)
-            .Delta(DeltaValue)
-            .AllowSpin(true)
-            .OnValueChanged_Lambda([&Value](T NewValue) {
-                Value = NewValue;
-            })
+            MakeStatItem([this]()
+            {
+                AFlashPawn* Pawn = SelectionManager.IsValid()
+                    ? SelectionManager->GetSelectedFlashPawn().Get() : nullptr;
+                return FText::FromString(Pawn ? Pawn->GetActorLabel() : TEXT("No FlashPawn"));
+            }, FVCCSimUIHelpers::ColorTextPrimary())
         ]
-    );
+        + SWrapBox::Slot() [ MakeDot() ]
+        + SWrapBox::Slot()
+        [
+            MakeStatItem([this]()
+            {
+                if (!SelectionManager.IsValid()) return FText::FromString(TEXT("—"));
+                return FText::FromString(FString::Printf(TEXT("%d×%d"),
+                    SelectionManager->GetTargetCameraWidth(),
+                    SelectionManager->GetTargetCameraHeight()));
+            }, FVCCSimUIHelpers::ColorAccent())
+        ]
+        + SWrapBox::Slot() [ MakeDot() ]
+        + SWrapBox::Slot()
+        [
+            MakeStatItem([this]()
+            {
+                const int32 ActiveCams = SelectionManager.IsValid()
+                    ? SelectionManager->GetActiveCameraCount() : 0;
+                return FText::FromString(FString::Printf(TEXT("%d cam%s"),
+                    ActiveCams, ActiveCams == 1 ? TEXT("") : TEXT("s")));
+            }, FVCCSimUIHelpers::ColorTextSecondary())
+        ]
+        + SWrapBox::Slot() [ MakeDot() ]
+        + SWrapBox::Slot()
+        [
+            MakeStatItem([this]()
+            {
+                AFlashPawn* Pawn = SelectionManager.IsValid()
+                    ? SelectionManager->GetSelectedFlashPawn().Get() : nullptr;
+                const int32 Poses = Pawn ? Pawn->GetPoseCount() : 0;
+                return FText::FromString(FString::Printf(TEXT("%d poses"), Poses));
+            }, FVCCSimUIHelpers::ColorTextSecondary())
+        ]
+        + SWrapBox::Slot() [ MakeDot() ]
+        + SWrapBox::Slot()
+        [
+            MakeStatItem([this]()
+            {
+                const int32 Targets = SelectionManager.IsValid()
+                    ? SelectionManager->GetEnabledTargetActorCount() : 0;
+                return FText::FromString(FString::Printf(TEXT("%d targets"), Targets));
+            }, FVCCSimUIHelpers::ColorTextSecondary())
+        ],
+        FMargin(8.f, 5.f));
+}
+
+TSharedRef<SWidget> SVCCSimPanel::CreateSegmentedNavBar()
+{
+    return SNew(SBorder)
+        .BorderImage(FVCCSimUIHelpers::GetSegmentedTrackBrush())
+        .Padding(FMargin(3.f))
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 2.f, 0.f))
+            [
+                CreateNavTabButton(0, TEXT("Setup"),
+                    TEXT("FlashPawn, camera channels, resolution, target actors & ground overrides"))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1.f, 0.f, 1.f, 0.f))
+            [
+                CreateNavTabButton(1, TEXT("Capture"),
+                    TEXT("Path generation, pose preview, lighting schedule & dataset capture"))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(2.f, 0.f, 0.f, 0.f))
+            [
+                CreateNavTabButton(2, TEXT("Tools"),
+                    TEXT("Scene analysis & point cloud visualization"))
+            ]
+        ];
+}
+
+TSharedRef<SWidget> SVCCSimPanel::CreateNavTabButton(int32 TabIdx, const FString& Label, const FString& ToolTip)
+{
+    return SNew(SButton)
+        .ButtonStyle(&FVCCSimUIHelpers::GetChipButtonStyle())
+        .ContentPadding(FMargin(0.f))
+        .ToolTipText(FText::FromString(ToolTip))
+        .OnClicked_Lambda([this, TabIdx]() -> FReply
+        {
+            ActiveTabIndex = TabIdx;
+            return FReply::Handled();
+        })
+        [
+            SNew(SBorder)
+            .BorderImage_Lambda([this, TabIdx]() -> const FSlateBrush*
+            {
+                return (ActiveTabIndex == TabIdx)
+                    ? FVCCSimUIHelpers::GetPillAccentBrush()
+                    : FAppStyle::GetBrush("NoBrush");
+            })
+            .Padding(FMargin(6.f, 5.f))
+            .HAlign(HAlign_Center)
+            .VAlign(VAlign_Center)
+            [
+                SNew(STextBlock)
+                .Text(FText::FromString(Label))
+                .Font(FVCCSimUIHelpers::FontButton())
+                .Justification(ETextJustify::Center)
+                .ColorAndOpacity_Lambda([this, TabIdx]()
+                {
+                    return FSlateColor(ActiveTabIndex == TabIdx
+                        ? FVCCSimUIHelpers::ColorTextPrimary()
+                        : FVCCSimUIHelpers::ColorTextSecondary());
+                })
+            ]
+        ];
 }
 
 // ============================================================================
-// PANEL STATE PERSISTENCE IMPLEMENTATION
+// PANEL STATE PERSISTENCE
 // ============================================================================
 
 void SVCCSimPanel::SavePanelState()
@@ -373,29 +520,23 @@ void SVCCSimPanel::UpdateSubPanelsFromState()
     {
         SelectionManager->SetFlashPawnSectionExpanded(States.bFlashPawnSectionExpanded);
     }
-
     if (PathImageCaptureManager.IsValid())
     {
         PathImageCaptureManager->SetPathImageCaptureSectionExpanded(States.bPathImageCaptureSectionExpanded);
         PathImageCaptureManager->LoadFromConfigManager();
     }
-
     if (SceneAnalysisManager.IsValid())
     {
         SceneAnalysisManager->SetSceneAnalysisSectionExpanded(States.bSceneAnalysisSectionExpanded);
     }
-
     if (PointCloudManager.IsValid())
     {
         PointCloudManager->SetPointCloudSectionExpanded(States.bPointCloudSectionExpanded);
     }
-
     if (SelectionManager.IsValid())
     {
         SelectionManager->LoadFromConfigManager();
     }
-
-    UE_LOG(LogVCCSimEditor, Log, TEXT("Sub-panel states updated from centralized configuration"));
 }
 
 void SVCCSimPanel::GatherSubPanelStates()
@@ -406,43 +547,31 @@ void SVCCSimPanel::GatherSubPanelStates()
     {
         States.bFlashPawnSectionExpanded = SelectionManager->IsFlashPawnSectionExpanded();
     }
-
     if (PathImageCaptureManager.IsValid())
     {
         States.bPathImageCaptureSectionExpanded = PathImageCaptureManager->IsPathImageCaptureSectionExpanded();
         PathImageCaptureManager->SaveToConfigManager();
     }
-
     if (SceneAnalysisManager.IsValid())
     {
         States.bSceneAnalysisSectionExpanded = SceneAnalysisManager->IsSceneAnalysisSectionExpanded();
     }
-
     if (PointCloudManager.IsValid())
     {
         States.bPointCloudSectionExpanded = PointCloudManager->IsPointCloudSectionExpanded();
     }
 
     FVCCSimConfigManager::Get().SetPanelStates(States);
-    UE_LOG(LogVCCSimEditor, VeryVerbose, TEXT("Sub-panel states gathered for centralized persistence"));
-}
-
-FString SVCCSimPanel::GetTimestampedFilename()
-{
-    FDateTime Now = FDateTime::Now();
-    return FString::Printf(TEXT("%04d%02d%02d_%02d%02d%02d"),
-        Now.GetYear(), Now.GetMonth(), Now.GetDay(),
-        Now.GetHour(), Now.GetMinute(), Now.GetSecond());
 }
 
 // ============================================================================
-// PANEL FACTORY IMPLEMENTATION
+// PANEL FACTORY
 // ============================================================================
 
 namespace FVCCSimPanelFactory
 {
     const FName TabId = FName("VCCSimPanel");
-    
+
     void RegisterTabSpawner(FTabManager& TabManager)
     {
         TabManager.RegisterTabSpawner(TabId, FOnSpawnTab::CreateLambda([](const FSpawnTabArgs& Args)

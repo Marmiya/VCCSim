@@ -17,203 +17,172 @@
 
 #include "Editor/Panels/VCCSimPanelPointCloud.h"
 #include "Utils/VCCSimUIHelpers.h"
-#include "Styling/AppStyle.h"
+#include "Misc/Paths.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 
 TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudPanel()
 {
-    return SNew(SExpandableArea)
-        .InitiallyCollapsed(!bPointCloudSectionExpanded)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryTop"))
-        .BorderBackgroundColor(FColor(48, 48, 48))
-        .OnAreaExpansionChanged_Lambda([this](bool bIsExpanded)
-        {
-            bPointCloudSectionExpanded = bIsExpanded;
-        })
-        .HeaderContent()
+    return FVCCSimUIHelpers::CreateCollapsibleCard(
+        TEXT("Point Cloud Visualization"),
+        SNew(SVerticalBox)
+
+        // Status readout well
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            SNew(STextBlock)
-            .Text(FText::FromString("Point Cloud Visualization"))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-            .TransformPolicy(ETextTransformPolicy::ToUpper)
-        ]
-        .BodyContent()
-        [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-            .BorderBackgroundColor(FColor(5, 5, 5, 255))
-            .Padding(FMargin(15, 6))
-            [
+            FVCCSimUIHelpers::CreateWell(
                 SNew(SVerticalBox)
-
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(5)
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))
                 [
-                    SNew(SHorizontalBox)
-
-                    + SHorizontalBox::Slot()
-                    .FillWidth(1.0f)
-                    [
-                        SAssignNew(PointCloudStatusText, STextBlock)
-                        .Text_Lambda([this]()
+                    SAssignNew(PointCloudStatusText, STextBlock)
+                    .Font(FVCCSimUIHelpers::FontMono())
+                    .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary())
+                    .Text_Lambda([this]()
+                    {
+                        if (!PointCloudMgr || !PointCloudMgr->IsLoaded())
                         {
-                            if (!PointCloudMgr->IsLoaded())
-                            {
-                                return FText::FromString("No point cloud loaded");
-                            }
-                            return FText::FromString(FString::Printf(TEXT("Loaded: %d points from %s"),
-                                PointCloudMgr->GetPointCount(), *FPaths::GetBaseFilename(PointCloudMgr->GetLoadedPath())));
-                        })
-                    ]
+                            return FText::FromString(TEXT("No point cloud loaded"));
+                        }
+                        return FText::FromString(FString::Printf(TEXT("%s (%d pts)"),
+                            *FPaths::GetBaseFilename(PointCloudMgr->GetLoadedPath()),
+                            PointCloudMgr->GetPointCount()));
+                    })
                 ]
-
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(5)
+                + SVerticalBox::Slot().AutoHeight()
                 [
                     SNew(SHorizontalBox)
-
-                    + SHorizontalBox::Slot()
-                    .FillWidth(0.5f)
+                    + SHorizontalBox::Slot().FillWidth(1.f)
                     [
                         SAssignNew(PointCloudColorStatusText, STextBlock)
+                        .Font(FVCCSimUIHelpers::FontMicroLabel())
+                        .ColorAndOpacity_Lambda([this]()
+                        {
+                            return FSlateColor((PointCloudMgr && PointCloudMgr->HasColors())
+                                ? FVCCSimUIHelpers::ColorSuccess()
+                                : FVCCSimUIHelpers::ColorTextMuted());
+                        })
                         .Text_Lambda([this]()
                         {
-                            return FText::FromString(PointCloudMgr->HasColors() ? "Colors: Available" : "Colors: Not Available");
+                            return FText::FromString((PointCloudMgr && PointCloudMgr->HasColors())
+                                ? TEXT("● Colors") : TEXT("○ No Colors"));
                         })
                     ]
-
-                    + SHorizontalBox::Slot()
-                    .FillWidth(0.5f)
+                    + SHorizontalBox::Slot().FillWidth(1.f)
                     [
                         SAssignNew(PointCloudNormalStatusText, STextBlock)
+                        .Font(FVCCSimUIHelpers::FontMicroLabel())
+                        .ColorAndOpacity_Lambda([this]()
+                        {
+                            return FSlateColor((PointCloudMgr && PointCloudMgr->HasNormals())
+                                ? FVCCSimUIHelpers::ColorAccent()
+                                : FVCCSimUIHelpers::ColorTextMuted());
+                        })
                         .Text_Lambda([this]()
                         {
-                            return FText::FromString(PointCloudMgr->HasNormals() ? "Normals: Available" : "Normals: Not Available");
+                            return FText::FromString((PointCloudMgr && PointCloudMgr->HasNormals())
+                                ? TEXT("● Normals") : TEXT("○ No Normals"));
                         })
                     ]
-                ]
+                ],
+                FMargin(8.f, 6.f))
+        ]
 
-                + SVerticalBox::Slot()
-                .MaxHeight(1)
-                [
-                    FVCCSimUIHelpers::CreateSeparator()
-                ]
+        // Display toggles
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            CreatePointCloudNormalControls()
+        ]
 
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(5)
-                [
-                    CreatePointCloudButtons()
-                ]
-
-                + SVerticalBox::Slot()
-                .MaxHeight(1)
-                [
-                    FVCCSimUIHelpers::CreateSeparator()
-                ]
-
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(5)
-                [
-                    CreatePointCloudNormalControls()
-                ]
-            ]
-        ];
+        // Actions
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            CreatePointCloudButtons()
+        ],
+        bPointCloudSectionExpanded,
+        FVCCSimUIHelpers::CreateStatusBadge(
+            [this]()
+            {
+                if (!PointCloudMgr || !PointCloudMgr->IsLoaded())
+                    return FText::FromString(TEXT("Empty"));
+                return FText::FromString(FString::Printf(TEXT("%d pts"), PointCloudMgr->GetPointCount()));
+            },
+            [this]()
+            {
+                return (PointCloudMgr && PointCloudMgr->IsLoaded())
+                    ? FVCCSimUIHelpers::ColorAccent()
+                    : FVCCSimUIHelpers::ColorTextMuted();
+            }));
 }
 
 TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudButtons()
 {
     return SNew(SHorizontalBox)
-
-        + SHorizontalBox::Slot()
-        .FillWidth(0.33f)
-        .Padding(2)
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 3.f, 0.f))
         [
-            SAssignNew(LoadPointCloudButton, SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-            .ContentPadding(FMargin(4, 2))
-            .Text(FText::FromString("Load Point Cloud"))
-            .OnClicked_Lambda([this]() { return OnLoadPointCloudClicked(); })
+            FVCCSimUIHelpers::CreateDynamicButton(
+                []() { return FText::FromString(TEXT("Load PLY")); },
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() { return OnLoadPointCloudClicked(); },
+                nullptr,
+                TEXT("Load a .ply point cloud file"),
+                FMargin(6.f, 4.f),
+                &LoadPointCloudButton)
         ]
-
-        + SHorizontalBox::Slot()
-        .FillWidth(0.33f)
-        .Padding(2)
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1.5f, 0.f))
         [
-            SAssignNew(VisualizePointCloudButton, SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-            .ContentPadding(FMargin(4, 2))
-            .Text_Lambda([this]()
-            {
-                return FText::FromString(PointCloudMgr->IsVisualized() ? "Hide Point Cloud" : "Show Point Cloud");
-            })
-            .IsEnabled_Lambda([this]()
-            {
-                return PointCloudMgr->IsLoaded();
-            })
-            .OnClicked_Lambda([this]() { return OnTogglePointCloudVisualizationClicked(); })
+            FVCCSimUIHelpers::CreateDynamicButton(
+                [this]()
+                {
+                    return FText::FromString((PointCloudMgr && PointCloudMgr->IsVisualized())
+                        ? TEXT("Hide") : TEXT("Show"));
+                },
+                FVCCSimUIHelpers::GetPrimaryButtonStyle(),
+                [this]() { return OnTogglePointCloudVisualizationClicked(); },
+                [this]() { return PointCloudMgr && PointCloudMgr->IsLoaded(); },
+                TEXT("Toggle point cloud rendering in the viewport"),
+                FMargin(6.f, 4.f),
+                &VisualizePointCloudButton)
         ]
-
-        + SHorizontalBox::Slot()
-        .FillWidth(0.33f)
-        .Padding(2)
+        + SHorizontalBox::Slot().FillWidth(0.8f).Padding(FMargin(3.f, 0.f, 0.f, 0.f))
         [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-            .ContentPadding(FMargin(4, 2))
-            .Text(FText::FromString("Clear Point Cloud"))
-            .IsEnabled_Lambda([this]()
-            {
-                return PointCloudMgr->IsLoaded();
-            })
-            .OnClicked_Lambda([this]() { return OnClearPointCloudClicked(); })
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Clear"),
+                FVCCSimUIHelpers::GetDangerButtonStyle(),
+                [this]() { return OnClearPointCloudClicked(); },
+                [this]() { return PointCloudMgr && PointCloudMgr->IsLoaded(); },
+                TEXT("Unload and clear point cloud visualization"),
+                FMargin(6.f, 4.f))
         ];
 }
 
 TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudNormalControls()
 {
-    return SNew(SHorizontalBox)
-
-        + SHorizontalBox::Slot()
-        .FillWidth(0.5f)
-        .Padding(2)
+    return SNew(SWrapBox)
+        .UseAllottedSize(true)
+        .InnerSlotPadding(FVector2D(6.f, 5.f))
+        + SWrapBox::Slot()
         [
-            SAssignNew(ShowColorsCheckBox, SCheckBox)
-            .Content()
-            [
-                SNew(STextBlock).Text(FText::FromString("Show Colors"))
-            ]
-            .IsChecked_Lambda([this]()
-            {
-                return bShowColors ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
-            })
-            .IsEnabled_Lambda([this]()
-            {
-                return PointCloudMgr->IsLoaded() && PointCloudMgr->HasColors();
-            })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) { OnShowColorsChanged(NewState); })
+            FVCCSimUIHelpers::CreateToggleChip(
+                TEXT("Show Colors"),
+                TEXT("Render vertex colors from the loaded point cloud"),
+                [this]() { return bShowColors; },
+                [this]() { OnShowColorsChanged(bShowColors ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); },
+                [this]() { return PointCloudMgr && PointCloudMgr->IsLoaded() && PointCloudMgr->HasColors(); })
         ]
-
-        + SHorizontalBox::Slot()
-        .FillWidth(0.5f)
-        .Padding(2)
+        + SWrapBox::Slot()
         [
-            SAssignNew(ShowNormalsCheckBox, SCheckBox)
-            .Content()
-            [
-                SNew(STextBlock).Text(FText::FromString("Show Normals"))
-            ]
-            .IsChecked_Lambda([this]()
-            {
-                return bShowNormals ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
-            })
-            .IsEnabled_Lambda([this]()
-            {
-                return PointCloudMgr->IsLoaded() && PointCloudMgr->HasNormals();
-            })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) { OnShowNormalsChanged(NewState); })
+            FVCCSimUIHelpers::CreateToggleChip(
+                TEXT("Show Normals"),
+                TEXT("Render surface normals from the loaded point cloud"),
+                [this]() { return bShowNormals; },
+                [this]() { OnShowNormalsChanged(bShowNormals ? ECheckBoxState::Unchecked : ECheckBoxState::Checked); },
+                [this]() { return PointCloudMgr && PointCloudMgr->IsLoaded() && PointCloudMgr->HasNormals(); })
         ];
 }

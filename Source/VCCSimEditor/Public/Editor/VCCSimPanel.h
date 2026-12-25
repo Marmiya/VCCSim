@@ -12,7 +12,7 @@
  * GNU Affero General Public License for more details.
  *
  * You should have received a copy of the GNU Affero General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
 #pragma once
@@ -20,16 +20,11 @@
 #include "CoreMinimal.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/SCompoundWidget.h"
-#include "Widgets/Layout/SExpandableArea.h"
-#include "Editor/PropertyEditor/Public/IDetailsView.h"
-#include "Misc/Paths.h"
-#include "AssetRegistry/AssetData.h"
 
 class FVCCSimPanelPointCloud;
 class FVCCSimPanelSelection;
 class FVCCSimPanelPathImageCapture;
 class FVCCSimPanelSceneAnalysis;
-
 
 class VCCSIMEDITOR_API SVCCSimPanel final : public SCompoundWidget
 {
@@ -40,13 +35,7 @@ public:
     ~SVCCSimPanel();
 
     void Construct(const FArguments& InArgs);
-    
-    // Update signature to match UE's selection event
     void OnSelectionChanged(UObject* Object);
-
-    // ============================================================================
-    // PANEL STATE PERSISTENCE
-    // ============================================================================
 
     void SavePanelState();
     void LoadPanelState();
@@ -54,63 +43,26 @@ public:
 private:
     EActiveTimerReturnType AutoSavePanelState(double InCurrentTime, float InDeltaTime);
 
-    // ============================================================================
-    // UI ELEMENTS
-    // ============================================================================
-    
-    // Logo brushes
+    void LoadLogoImages();
+    void CreateMainLayout();
+
+    TSharedRef<SWidget> CreateHeaderBar();
+    TSharedRef<SWidget> CreateStatusStrip();
+    TSharedRef<SWidget> CreateSegmentedNavBar();
+    TSharedRef<SWidget> CreateNavTabButton(int32 TabIdx, const FString& Label, const FString& ToolTip);
+    TSharedRef<SWidget> WrapInScrollTab(TSharedRef<SWidget> Content);
+
+    void UpdateSubPanelsFromState();
+    void GatherSubPanelStates();
+
     TSharedPtr<FSlateDynamicImageBrush> VCCLogoBrush;
-    TSharedPtr<FSlateDynamicImageBrush> SZULogoBrush;
-    
-    // ============================================================================
-    // STATE VARIABLES
-    // ============================================================================
-    
-    // Panel managers
+
     TSharedPtr<FVCCSimPanelPointCloud> PointCloudManager;
     TSharedPtr<FVCCSimPanelSelection> SelectionManager;
     TSharedPtr<FVCCSimPanelPathImageCapture> PathImageCaptureManager;
     TSharedPtr<FVCCSimPanelSceneAnalysis> SceneAnalysisManager;
 
-    // ============================================================================
-    // INITIALIZATION AND CLEANUP
-    // ============================================================================
-    
-    void LoadLogoImages();
-    void CreateMainLayout();
-    
-    // ============================================================================
-    // UI CONSTRUCTION HELPERS
-    // ============================================================================
-    
-    // Main panel creators
-    TSharedRef<SWidget> CreateLogoPanel();
-    TSharedRef<SWidget> CreateSceneAnalysisPanel();
-    TSharedRef<SWidget> CreatePointCloudPanel();
-    
-    // Style and layout helpers (now using FVCCSimUIHelpers)
-    
-
-    template<typename T>
-    TSharedRef<SWidget> CreateNumericPropertyRow(
-        const FString& Label,
-        TSharedPtr<SNumericEntryBox<T>>& SpinBox,
-        TOptional<T>& Value,
-        T MinValue,
-        T DeltaValue);
-
-    // ============================================================================
-    // PANEL STATE PERSISTENCE (PRIVATE)
-    // ============================================================================
-
-    void UpdateSubPanelsFromState();
-    void GatherSubPanelStates();
-
-    // ============================================================================
-    // UTILITY FUNCTIONS
-    // ============================================================================
-
-    static FString GetTimestampedFilename();
+    int32 ActiveTabIndex = 0;
 };
 
 namespace FVCCSimPanelFactory

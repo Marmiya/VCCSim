@@ -1163,13 +1163,30 @@ void FVCCSimPanelSelection::ClearSelections()
 
 bool FVCCSimPanelSelection::HasAnyActiveCamera() const
 {
-    return (bHasRGBCamera && bUseRGBCamera) ||
-           (bHasDepthCamera && bUseDepthCamera) ||
-           (bHasSegmentationCamera && bUseSegmentationCamera) ||
-           (bHasNormalCamera && bUseNormalCamera) ||
-           (bHasRGBLinearCamera && bUseRGBLinearCamera) ||
-           (bHasBaseColorCamera && bUseBaseColorCamera) ||
-           (bHasBaseColorLinearCamera && bUseBaseColorLinearCamera) ||
-           (bHasMaterialPropertiesCamera && bUseMaterialPropertiesCamera) ||
-           (bHasShadingCamera && bUseShadingCamera);
+    return GetActiveCameraCount() > 0;
+}
+
+int32 FVCCSimPanelSelection::GetActiveCameraCount() const
+{
+    int32 Count = 0;
+    if (bHasRGBCamera && bUseRGBCamera) ++Count;
+    if (bHasDepthCamera && bUseDepthCamera) ++Count;
+    if (bHasSegmentationCamera && bUseSegmentationCamera) ++Count;
+    if (bHasNormalCamera && bUseNormalCamera) ++Count;
+    if (bHasRGBLinearCamera && bUseRGBLinearCamera) ++Count;
+    if (bHasBaseColorCamera && bUseBaseColorCamera) ++Count;
+    if (bHasBaseColorLinearCamera && bUseBaseColorLinearCamera) ++Count;
+    if (bHasMaterialPropertiesCamera && bUseMaterialPropertiesCamera) ++Count;
+    if (bHasShadingCamera && bUseShadingCamera) ++Count;
+    return Count;
+}
+
+int32 FVCCSimPanelSelection::GetEnabledTargetActorCount() const
+{
+    int32 Count = 0;
+    for (const TSharedPtr<FVCCSimTargetActorItem>& Item : TargetActorItems)
+    {
+        if (Item.IsValid() && Item->bEnabled) ++Count;
+    }
+    return Count;
 }

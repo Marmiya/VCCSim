@@ -12,381 +12,400 @@
  * GNU Affero General Public License for more details.
  *
  * You should have received a copy of the GNU Affero General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "Editor/Panels/VCCSimPanelPathImageCapture.h"
 #include "Editor/Panels/VCCSimPanelSelection.h"
 #include "Utils/VCCSimUIHelpers.h"
 #include "Pawns/FlashPawn.h"
-#include "Styling/AppStyle.h"
-#include "Styling/CoreStyle.h"
+#include "Editor.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 
 // ============================================================================
-// UI CONSTRUCTION
+// CAPTURE TAB ROOT
 // ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePathImageCapturePanel()
 {
-    return FVCCSimUIHelpers::CreateCollapsibleSection(
-        "Path Configuration & Image Capture",
-        SNew(SVerticalBox)
+    return SNew(SVerticalBox)
 
-        // Path Configuration Section
-        +SVerticalBox::Slot()
+        // Card 1: Path Generation
+        + SVerticalBox::Slot()
         .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            CreatePathConfigSection()
+            FVCCSimUIHelpers::CreateCollapsibleCard(
+                TEXT("Path Generation"),
+                CreatePathConfigSection(),
+                bPathGenSectionExpanded,
+                FVCCSimUIHelpers::CreateStatusBadge(
+                    [this]()
+                    {
+                        AFlashPawn* Pawn = SelectionManager.IsValid()
+                            ? SelectionManager.Pin()->GetSelectedFlashPawn().Get() : nullptr;
+                        const int32 N = Pawn ? Pawn->GetPoseCount() : 0;
+                        return N > 0
+                            ? FText::FromString(FString::Printf(TEXT("%d poses"), N))
+                            : FText::FromString(TEXT("No path"));
+                    },
+                    [this]()
+                    {
+                        AFlashPawn* Pawn = SelectionManager.IsValid()
+                            ? SelectionManager.Pin()->GetSelectedFlashPawn().Get() : nullptr;
+                        return (Pawn && Pawn->GetPoseCount() > 0)
+                            ? FVCCSimUIHelpers::ColorSuccess()
+                            : FVCCSimUIHelpers::ColorTextMuted();
+                    }))
         ]
 
-        +SVerticalBox::Slot()
-        .MaxHeight(1)
-        .Padding(FMargin(0, 8, 0, 8))
-        [
-           FVCCSimUIHelpers::CreateSeparator()
-        ]
-
-        // Image Capture Section
-        +SVerticalBox::Slot()
+        // Card 2: Pose Preview & Quick Capture
+        + SVerticalBox::Slot()
         .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            CreateImageCaptureSection()
+            FVCCSimUIHelpers::CreateCollapsibleCard(
+                TEXT("Pose Preview & Quick Capture"),
+                CreateImageCaptureSection(),
+                bPosePreviewSectionExpanded,
+                FVCCSimUIHelpers::CreateStatusBadge(
+                    [this]()
+                    {
+                        AFlashPawn* Pawn = SelectionManager.IsValid()
+                            ? SelectionManager.Pin()->GetSelectedFlashPawn().Get() : nullptr;
+                        const int32 Total = Pawn ? Pawn->GetPoseCount() : 0;
+                        if (Total <= 0) return FText::FromString(TEXT("Idle"));
+                        const int32 Cur = FMath::Clamp(Pawn->GetCurrentIndex() + 1, 1, Total);
+                        return FText::FromString(FString::Printf(TEXT("%d / %d"), Cur, Total));
+                    },
+                    [this]()
+                    {
+                        return bAutoCaptureInProgress
+                            ? FVCCSimUIHelpers::ColorAccent()
+                            : FVCCSimUIHelpers::ColorTextSecondary();
+                    }))
         ]
 
-        +SVerticalBox::Slot()
-        .MaxHeight(1)
-        .Padding(FMargin(0, 8, 0, 8))
-        [
-           FVCCSimUIHelpers::CreateSeparator()
-        ]
-
-        // Dataset Configuration Section
-        +SVerticalBox::Slot()
+        // Card 3: Lighting Schedule & Sun Position Calculator
+        + SVerticalBox::Slot()
         .AutoHeight()
-        [
-            CreateDatasetConfigSection()
-        ]
-
-        +SVerticalBox::Slot()
-        .MaxHeight(1)
-        .Padding(FMargin(0, 4, 0, 4))
-        [
-            FVCCSimUIHelpers::CreateSeparator()
-        ]
-
-        // Lighting Schedule Section
-        +SVerticalBox::Slot()
-        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
             CreateLightingScheduleSection()
         ]
 
-        +SVerticalBox::Slot()
-        .MaxHeight(1)
-        .Padding(FMargin(0, 4, 0, 4))
+        // Card 4: Dataset Output & Capture
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            FVCCSimUIHelpers::CreateCard(
+                TEXT("Dataset Output & Capture"),
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+                [
+                    CreateDatasetConfigSection()
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+                [
+                    FVCCSimUIHelpers::CreateSeparator()
+                ]
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    CreateDatasetCaptureSection()
+                ])
+        ];
+}
+
+// ============================================================================
+// PATH GENERATION
+// ============================================================================
+
+TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePathConfigSection()
+{
+    auto TwoCol = [](TSharedRef<SWidget> Left, TSharedRef<SWidget> Right) -> TSharedRef<SWidget>
+    {
+        return SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f)) [ Left ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f)) [ Right ];
+    };
+
+    return SNew(SVerticalBox)
+
+        // Pass mode toggle chips
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            SNew(SWrapBox)
+            .UseAllottedSize(true)
+            .InnerSlotPadding(FVector2D(5.f, 5.f))
+
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Survey"),
+                    TEXT("Generate top-down / oblique zigzag survey pass. Off = skip zigzag survey completely."),
+                    [this]() { return bOrbitIncludeSurvey; },
+                    [this]() { bOrbitIncludeSurvey = !bOrbitIncludeSurvey; SaveToConfigManager(); })
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Oblique 5-Lens"),
+                    TEXT("5-lens oblique survey: nadir + 4 passes tilted toward N/S/E/W (~5x survey poses)."),
+                    [this]() { return bOrbitIncludeOblique; },
+                    [this]() { bOrbitIncludeOblique = !bOrbitIncludeOblique; SaveToConfigManager(); },
+                    [this]() { return bOrbitIncludeSurvey; })
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Side Orbit"),
+                    TEXT("Generate per-building facade orbit rings around detected buildings."),
+                    [this]() { return bOrbitSideOrbit; },
+                    [this]() { bOrbitSideOrbit = !bOrbitSideOrbit; SaveToConfigManager(); })
+            ]
+        ]
+
+        // Survey Scope selector
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            FVCCSimUIHelpers::CreateLabeledField(
+                TEXT("Survey Scope"),
+                SAssignNew(SurveyScopeComboBox, SComboBox<TSharedPtr<FString>>)
+                .OptionsSource(&SurveyScopeOptions)
+                .InitiallySelectedItem(SurveyScopeOptions.IsValidIndex(OrbitSurveyScope) ? SurveyScopeOptions[OrbitSurveyScope] : nullptr)
+                .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
+                .ToolTipText(FText::FromString(TEXT(
+                    "Controls how the zigzag survey treats ground actors in open scenes:\n"
+                    "- All Targets: sweep every enabled target actor (including ground).\n"
+                    "- Skip Ground: skip open ground (auto-detected + manual Ground Actors); keep poses viewing non-ground targets + Buffer.\n"
+                    "- Buildings Only: only keep poses viewing detected buildings + Buffer (also skips scattered lawn props).")))
+                .OnGenerateWidget_Lambda([](TSharedPtr<FString> Item)
+                {
+                    return SNew(STextBlock)
+                        .Text(FText::FromString(Item.IsValid() ? *Item : FString()))
+                        .Font(FVCCSimUIHelpers::FontLabel());
+                })
+                .OnSelectionChanged_Lambda([this](TSharedPtr<FString> Selected, ESelectInfo::Type)
+                {
+                    const int32 Idx = SurveyScopeOptions.IndexOfByKey(Selected);
+                    if (Idx != INDEX_NONE && OrbitSurveyScope != Idx)
+                    {
+                        OrbitSurveyScope = Idx;
+                        SaveToConfigManager();
+                    }
+                })
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda([this]()
+                    {
+                        return SurveyScopeOptions.IsValidIndex(OrbitSurveyScope)
+                            ? FText::FromString(*SurveyScopeOptions[OrbitSurveyScope])
+                            : FText::FromString(TEXT("All Targets"));
+                    })
+                    .Font(FVCCSimUIHelpers::FontLabel())
+                ],
+                TEXT("Open-scene ground filtering strategy for the zigzag survey"),
+                [this]() { return bOrbitIncludeSurvey; })
+        ]
+
+        // 5 Clean 2-column parameter rows
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            TwoCol(
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Margin (cm)"), OrbitMarginSpinBox, OrbitMarginValue, OrbitMargin,
+                    50.f, 50000.f, 50.f),
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Start Height (cm)"), OrbitStartHeightSpinBox, OrbitStartHeightValue, OrbitStartHeight,
+                    0.f, 50000.f, 50.f))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            TwoCol(
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("H-FOV (deg)"), OrbitCameraHFOVSpinBox, OrbitCameraHFOVValue, OrbitCameraHFOV,
+                    5.f, 160.f, 5.f),
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Oblique Rings"), OrbitObliqueRingsSpinBox, OrbitObliqueRingsValue, OrbitObliqueRings,
+                    0, 20, 1))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            TwoCol(
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("H-Overlap"), OrbitHOverlapSpinBox, OrbitHOverlapValue, OrbitHOverlap,
+                    0.f, 0.95f, 0.05f),
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("V-Overlap"), OrbitVOverlapSpinBox, OrbitVOverlapValue, OrbitVOverlap,
+                    0.f, 0.95f, 0.05f))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            TwoCol(
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Survey Overlap"), OrbitSurveyOverlapSpinBox, OrbitSurveyOverlapValue, OrbitSurveyOverlap,
+                    0.f, 0.95f, 0.05f),
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Nadir Alt (cm)"), OrbitNadirAltSpinBox, OrbitNadirAltValue, OrbitNadirAlt,
+                    100.f, 50000.f, 100.f))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            TwoCol(
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Tilt (deg)"), OrbitNadirTiltSpinBox, OrbitNadirTiltValue, OrbitNadirTiltAngle,
+                    0.f, 85.f, 1.f),
+                FVCCSimUIHelpers::CreateLabeledField(
+                    TEXT("Ground Buffer (m)"),
+                    FVCCSimUIHelpers::CreateWell(
+                        SAssignNew(OrbitSurveyBufferSpinBox, SNumericEntryBox<float>)
+                        .MinDesiredValueWidth(40.f)
+                        .Font(FVCCSimUIHelpers::FontLabel())
+                        .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; })
+                        .ToolTipText(FText::FromString(TEXT(
+                            "Extra horizontal ground skirt (meters) retained around non-ground targets / buildings when "
+                            "Survey Scope is Skip Ground or Buildings Only.")))
+                        .Value_Lambda([this]() { return OrbitSurveyBufferMValue; })
+                        .MinValue(0.f).MaxValue(500.f).Delta(1.f).AllowSpin(true)
+                        .OnValueChanged_Lambda([this](float ValMeters)
+                        {
+                            const float ClampedM = FMath::Max(0.f, ValMeters);
+                            OrbitSurveyBufferMValue = ClampedM;
+                            OrbitSurveyBuffer = ClampedM * 100.f;
+                        })
+                        .OnValueCommitted_Lambda([this](float ValMeters, ETextCommit::Type)
+                        {
+                            const float ClampedM = FMath::Max(0.f, ValMeters);
+                            OrbitSurveyBufferMValue = ClampedM;
+                            OrbitSurveyBuffer = ClampedM * 100.f;
+                            SaveToConfigManager();
+                        }),
+                        FMargin(3.f, 1.f)),
+                    TEXT("Horizontal ground buffer (meters) around focus targets"),
+                    [this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; }))
+        ]
+
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
             FVCCSimUIHelpers::CreateSeparator()
         ]
 
-        // Dataset Capture Section
-        +SVerticalBox::Slot()
-        .AutoHeight()
+        // Primary path actions (Generate + Show/Hide)
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 5.f))
         [
-            CreateDatasetCaptureSection()
-        ],
+            CreatePoseActionButtons()
+        ]
 
-        bPathImageCaptureSectionExpanded
-    );
+        // Secondary file actions (Load + Save)
+        + SVerticalBox::Slot().AutoHeight()
+        [
+            CreatePoseFileButtons()
+        ];
 }
 
-TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePathConfigSection()
+TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePoseActionButtons()
 {
-    return SNew(SVerticalBox)
-
-    // Orbit parameters (targets come from the shared list in the Object Selection panel)
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
+    return SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
         [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("Margin (cm)"), OrbitMarginSpinBox, OrbitMarginValue, OrbitMargin, 50.f, 50.f)
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f)
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("Survey Overlap"), OrbitSurveyOverlapSpinBox, OrbitSurveyOverlapValue, OrbitSurveyOverlap, 0.f, 0.05f)
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("H-FOV (deg)"), OrbitCameraHFOVSpinBox, OrbitCameraHFOVValue, OrbitCameraHFOV, 5.f, 5.f)
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f)
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("Start H (cm)"), OrbitStartHeightSpinBox, OrbitStartHeightValue, OrbitStartHeight, 0.f, 50.f)
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("H-Overlap"), OrbitHOverlapSpinBox, OrbitHOverlapValue, OrbitHOverlap, 0.f, 0.05f)
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f)
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("V-Overlap"), OrbitVOverlapSpinBox, OrbitVOverlapValue, OrbitVOverlap, 0.f, 0.05f)
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("Nadir Alt (cm)"), OrbitNadirAltSpinBox, OrbitNadirAltValue, OrbitNadirAlt, 100.f, 100.f)
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f)
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowFloat(
-                TEXT("Tilt (deg)"), OrbitNadirTiltSpinBox, OrbitNadirTiltValue, OrbitNadirTiltAngle, 0.f, 1.f)
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 8, 0))
-        [
-            FVCCSimUIHelpers::CreateNumericPropertyRowInt32(
-                TEXT("Oblique Rings"), OrbitObliqueRingsSpinBox, OrbitObliqueRingsValue, OrbitObliqueRings, 0, 1)
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-        [
-            SNew(SCheckBox)
-            .ToolTipText(FText::FromString(TEXT(
-                "Generate the top-down / oblique zigzag survey pass. Off = skip the zigzag survey completely "
-                "(use with Side Orbit for pure building facade + oblique rings).")))
-            .IsChecked_Lambda([this]() { return bOrbitIncludeSurvey ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
-            {
-                bOrbitIncludeSurvey = (S == ECheckBoxState::Checked);
-                SaveToConfigManager();
-            })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 10, 0))
-        [
-            SNew(STextBlock).Text(FText::FromString(TEXT("Survey")))
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-        [
-            SNew(SCheckBox)
-            .ToolTipText(FText::FromString(TEXT(
-                "5-lens oblique survey: a straight-down nadir pass PLUS four passes tilted by 'Tilt (deg)' "
-                "toward N/S/E/W (~5x the survey poses). Off = a single lens pitched by 'Tilt (deg)' (set "
-                "Tilt to 0 for straight down). Strip spacing always uses the tilted footprint to hold overlap.")))
-            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
-            .IsChecked_Lambda([this]() { return bOrbitIncludeOblique ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
-            {
-                bOrbitIncludeOblique = (S == ECheckBoxState::Checked);
-                SaveToConfigManager();
-            })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 10, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Oblique")))
-            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-        [
-            SNew(SCheckBox)
-            .ToolTipText(FText::FromString(TEXT(
-                "Also generate the per-building facade orbit rings. Off = region oblique/nadir survey only.")))
-            .IsChecked_Lambda([this]() { return bOrbitSideOrbit ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
-            {
-                bOrbitSideOrbit = (S == ECheckBoxState::Checked);
-                SaveToConfigManager();
-            })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(STextBlock).Text(FText::FromString(TEXT("Side Orbit")))
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 0, 0, 4))
-    [
-        SNew(SHorizontalBox)
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Survey Scope")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
-        ]
-        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 8, 0))
-        [
-            SAssignNew(SurveyScopeComboBox, SComboBox<TSharedPtr<FString>>)
-            .OptionsSource(&SurveyScopeOptions)
-            .InitiallySelectedItem(SurveyScopeOptions.IsValidIndex(OrbitSurveyScope) ? SurveyScopeOptions[OrbitSurveyScope] : nullptr)
-            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
-            .ToolTipText(FText::FromString(TEXT(
-                "Controls how the zigzag survey treats ground actors in open scenes:\n"
-                "- All Targets: sweep every enabled target actor (including ground).\n"
-                "- Skip Ground: skip open ground (auto-detected + manual Ground Actors); keep poses viewing non-ground targets + Buffer.\n"
-                "- Buildings Only: only keep poses viewing detected buildings + Buffer (also skips scattered lawn props).")))
-            .OnGenerateWidget_Lambda([](TSharedPtr<FString> Item)
-            {
-                return SNew(STextBlock)
-                    .Text(FText::FromString(Item.IsValid() ? *Item : FString()))
-                    .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"));
-            })
-            .OnSelectionChanged_Lambda([this](TSharedPtr<FString> Selected, ESelectInfo::Type)
-            {
-                const int32 Idx = SurveyScopeOptions.IndexOfByKey(Selected);
-                if (Idx != INDEX_NONE && OrbitSurveyScope != Idx)
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Generate Poses"),
+                FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                [this]() { return OnGeneratePosesClicked(); },
+                [this]()
                 {
-                    OrbitSurveyScope = Idx;
-                    SaveToConfigManager();
-                }
-            })
-            [
-                SNew(STextBlock)
-                .Text_Lambda([this]()
-                {
-                    return SurveyScopeOptions.IsValidIndex(OrbitSurveyScope)
-                        ? FText::FromString(*SurveyScopeOptions[OrbitSurveyScope])
-                        : FText::FromString(TEXT("All Targets"));
-                })
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            ]
+                    return SelectionManager.IsValid()
+                        && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid()
+                        && SelectionManager.Pin()->HasEnabledTargetActors();
+                },
+                TEXT("Generate survey and/or orbit poses using the Target Actors configured in the Setup tab"))
         ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
         [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Buffer (m)")))
-            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            .ColorAndOpacity(FColor(233, 233, 233))
-            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; })
-        ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-        [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-            .BorderBackgroundColor(FColor(5, 5, 5, 255))
-            .Padding(4, 0)
-            [
-                SAssignNew(OrbitSurveyBufferSpinBox, SNumericEntryBox<float>)
-                .MinDesiredValueWidth(48.f)
-                .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; })
-                .ToolTipText(FText::FromString(TEXT(
-                    "Extra horizontal ground skirt (meters) retained around non-ground targets / buildings when "
-                    "Survey Scope is Skip Ground or Buildings Only. 0 = only poses directly viewing targets.")))
-                .Value_Lambda([this]() { return OrbitSurveyBufferMValue; })
-                .MinValue(0.f).MaxValue(500.f).Delta(1.f).AllowSpin(true)
-                .OnValueChanged_Lambda([this](float ValMeters)
+            FVCCSimUIHelpers::CreateDynamicButton(
+                [this]() { return FText::FromString(bPathVisualized ? TEXT("Hide Path") : TEXT("Show Path")); },
+                bPathVisualized ? FVCCSimUIHelpers::GetDangerButtonStyle() : FVCCSimUIHelpers::GetPrimaryButtonStyle(),
+                [this]() { return OnTogglePathVisualizationClicked(); },
+                [this]()
                 {
-                    const float ClampedM = FMath::Max(0.f, ValMeters);
-                    OrbitSurveyBufferMValue = ClampedM;
-                    OrbitSurveyBuffer = ClampedM * 100.f;
-                })
-                .OnValueCommitted_Lambda([this](float ValMeters, ETextCommit::Type)
-                {
-                    const float ClampedM = FMath::Max(0.f, ValMeters);
-                    OrbitSurveyBufferMValue = ClampedM;
-                    OrbitSurveyBuffer = ClampedM * 100.f;
-                    SaveToConfigManager();
-                })
-            ]
-        ]
-    ]
-
-    +SVerticalBox::Slot()
-    .MaxHeight(1)
-    [
-        FVCCSimUIHelpers::CreateSeparator()
-    ]
-
-    // Load/Save Pose buttons
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 4))
-    [
-        CreatePoseFileButtons()
-    ]
-
-    +SVerticalBox::Slot()
-    .MaxHeight(1)
-    [
-        FVCCSimUIHelpers::CreateSeparator()
-    ]
-
-    // Action buttons
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(FMargin(0, 4, 0, 2))
-    [
-        CreatePoseActionButtons()
-    ];
+                    return SelectionManager.IsValid()
+                        && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid()
+                        && !bPathNeedsUpdate;
+                },
+                TEXT("Toggle 3D camera frustum / path visualization in the viewport"),
+                FMargin(10.f, 5.f),
+                &VisualizePathButton)
+        ];
 }
+
+TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePoseFileButtons()
+{
+    return SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Load Poses"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() { return OnLoadPoseClicked(); },
+                [this]()
+                {
+                    return SelectionManager.IsValid()
+                        && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
+                },
+                TEXT("Load a predefined camera pose file onto the FlashPawn"),
+                FMargin(8.f, 4.f))
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Save Poses"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() { return OnSavePoseClicked(); },
+                [this]()
+                {
+                    return SelectionManager.IsValid()
+                        && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid()
+                        && SelectionManager.Pin()->GetSelectedFlashPawn()->GetPoseCount() > 0;
+                },
+                TEXT("Save the currently generated poses to disk"),
+                FMargin(8.f, 4.f))
+        ];
+}
+
+// ============================================================================
+// POSE PREVIEW & QUICK CAPTURE
+// ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateImageCaptureSection()
 {
     return SNew(SVerticalBox)
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(0, 0, 0, 4)
-    [
-        FVCCSimUIHelpers::CreatePropertyRow(TEXT("Tick (s)"),
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
             SNew(SHorizontalBox)
-            + SHorizontalBox::Slot()
-            .FillWidth(1.f)
-            .Padding(0, 0, 6, 0)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
             [
-                SNew(SBorder)
-                .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                .BorderBackgroundColor(FColor(5, 5, 5, 255))
-                .Padding(4, 0)
-                [
-                    SAssignNew(CaptureTickIntervalSpinBox, SNumericEntryBox<float>)
-                    .Value_Lambda([this]() { return CaptureTickIntervalValue; })
-                    .MinValue(0.05f).MaxValue(5.f).Delta(0.05f).AllowSpin(true)
-                    .ToolTipText(FText::FromString(TEXT(
-                        "Interval between capture ticks during auto/dataset capture. "
-                        "Takes effect immediately, even while a capture is running.")))
-                    .OnValueChanged_Lambda([this](float Val)
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Tick Interval (s)"), CaptureTickIntervalSpinBox, CaptureTickIntervalValue, CaptureTickInterval,
+                    0.05f, 5.f, 0.05f, true,
+                    TEXT("Interval between capture ticks during auto/dataset capture. Takes effect immediately."),
+                    [this](float Val)
                     {
-                        CaptureTickInterval = FMath::Clamp(Val, 0.05f, 5.f);
-                        CaptureTickIntervalValue = CaptureTickInterval;
                         if (bAutoCaptureInProgress && GEditor)
                         {
                             GEditor->GetTimerManager()->SetTimer(
@@ -396,565 +415,217 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateImageCaptureSection()
                                 true);
                         }
                     })
-                ]
             ]
-            + SHorizontalBox::Slot()
-            .AutoWidth()
-            .VAlign(VAlign_Center)
-            .Padding(0, 0, 6, 0)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
             [
-                SNew(STextBlock)
-                .Text(FText::FromString(TEXT("Warmup")))
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Warmup Frames"), PoseWarmupFramesSpinBox, PoseWarmupFramesValue, PoseWarmupFrames,
+                    1, 30, 1, true,
+                    TEXT("Throwaway frames rendered at each pose before capture so occlusion culling & Lumen converge."))
             ]
-            + SHorizontalBox::Slot()
-            .FillWidth(1.f)
-            [
-                SNew(SBorder)
-                .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                .BorderBackgroundColor(FColor(5, 5, 5, 255))
-                .Padding(4, 0)
-                [
-                    SAssignNew(PoseWarmupFramesSpinBox, SNumericEntryBox<int32>)
-                    .Value_Lambda([this]() { return PoseWarmupFramesValue; })
-                    .MinValue(1).MaxValue(30).Delta(1).AllowSpin(true)
-                    .ToolTipText(FText::FromString(TEXT(
-                        "Throwaway frames rendered at each pose before capture, so occlusion culling and "
-                        "temporal state converge. Higher = fewer half-loaded buildings but slower capture. "
-                        "Takes effect from the next pose.")))
-                    .OnValueChanged_Lambda([this](int32 Val)
-                    {
-                        PoseWarmupFrames = FMath::Clamp(Val, 1, 30);
-                        PoseWarmupFramesValue = PoseWarmupFrames;
-                    })
-                ]
-            ]
-        )
-    ]
+        ]
 
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(0, 0, 0, 4)
-    [
-        CreateMovementButtons()
-    ]
-    
-    +SVerticalBox::Slot()
-    .MaxHeight(1)
-    [
-        FVCCSimUIHelpers::CreateSeparator()
-    ]
-    
-    +SVerticalBox::Slot()
-    .AutoHeight()
-    .Padding(0, 4, 0, 0)
-    [
-        CreateCaptureButtons()
-    ];
-}
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 5.f))
+        [
+            CreateMovementButtons()
+        ]
 
-TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePoseFileButtons()
-{
-    return SNew(SHorizontalBox)
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(0, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-        .ContentPadding(FMargin(4, 2))
-        .Text(FText::FromString("Load Predefined Pose"))
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([this]() { return OnLoadPoseClicked(); })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
-        })
-    ]
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(4, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-        .ContentPadding(FMargin(4, 2))
-        .HAlign(HAlign_Center)
-        .Text(FText::FromString("Save Generated Pose"))
-        .OnClicked_Lambda([this]() { return OnSavePoseClicked(); })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid() && 
-                   SelectionManager.Pin()->GetSelectedFlashPawn()->GetPoseCount() > 0;
-        })
-    ];
-}
-TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePoseActionButtons()
-{
-    return SNew(SHorizontalBox)
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(0, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-        .ContentPadding(FMargin(5, 2))
-        .Text(FText::FromString("Generate Poses"))
-        .HAlign(HAlign_Center)
-        .ToolTipText(FText::FromString(TEXT("Orbit targets come from the Target Actors list in the Object Selection panel")))
-        .OnClicked_Lambda([this]() { return OnGeneratePosesClicked(); })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid() &&
-                SelectionManager.Pin()->HasEnabledTargetActors();
-        })
-    ]
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(4, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SAssignNew(VisualizePathButton, SButton)
-        .ButtonStyle(bPathVisualized ? 
-           &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger") : 
-           &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"))
-        .ContentPadding(FMargin(5, 2))
-        .HAlign(HAlign_Center)
-        .Text_Lambda([this]() {
-            return FText::FromString(bPathVisualized ? "Hide Path" : "Show Path");
-        })
-        .OnClicked_Lambda([this]() { return OnTogglePathVisualizationClicked(); })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid() && !bPathNeedsUpdate;
-        })
-    ];
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        [
+            CreateCaptureButtons()
+        ];
 }
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateMovementButtons()
 {
     return SNew(SHorizontalBox)
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(0, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-        .ContentPadding(FMargin(5, 2))
-        .Text(FText::FromString("Move Back"))
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([this]() {
-            if (SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid())
-            {
-                AFlashPawn* Pawn = SelectionManager.Pin()->GetSelectedFlashPawn().Get();
-                Pawn->MoveBackward();
-                Pawn->PostEditMove(true);
-            }
-            return FReply::Handled();
-        })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
-        })
-    ]
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(4, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Default")
-        .ContentPadding(FMargin(5, 2))
-        .Text(FText::FromString("Move Next"))
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([this]() {
-            if (SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid())
-            {
-                AFlashPawn* Pawn = SelectionManager.Pin()->GetSelectedFlashPawn().Get();
-                Pawn->MoveForward();
-                Pawn->PostEditMove(true);
-            }
-            return FReply::Handled();
-        })
-        .IsEnabled_Lambda([this]() {
-            return SelectionManager.IsValid() &&
-                SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
-        })
-    ];
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("◀ Prev Pose"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() -> FReply
+                {
+                    if (SelectionManager.IsValid() && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid())
+                    {
+                        AFlashPawn* Pawn = SelectionManager.Pin()->GetSelectedFlashPawn().Get();
+                        Pawn->MoveBackward();
+                        Pawn->PostEditMove(true);
+                    }
+                    return FReply::Handled();
+                },
+                [this]()
+                {
+                    return SelectionManager.IsValid() && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
+                },
+                TEXT("Move FlashPawn to previous pose on path"),
+                FMargin(8.f, 4.f))
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Next Pose ▶"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() -> FReply
+                {
+                    if (SelectionManager.IsValid() && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid())
+                    {
+                        AFlashPawn* Pawn = SelectionManager.Pin()->GetSelectedFlashPawn().Get();
+                        Pawn->MoveForward();
+                        Pawn->PostEditMove(true);
+                    }
+                    return FReply::Handled();
+                },
+                [this]()
+                {
+                    return SelectionManager.IsValid() && SelectionManager.Pin()->GetSelectedFlashPawn().IsValid();
+                },
+                TEXT("Move FlashPawn to next pose on path"),
+                FMargin(8.f, 4.f))
+        ];
 }
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateCaptureButtons()
 {
+    auto CanCapture = [this]() -> bool
+    {
+        if (!SelectionManager.IsValid()) return false;
+        TSharedPtr<FVCCSimPanelSelection> SM = SelectionManager.Pin();
+        return SM.IsValid() && SM->GetSelectedFlashPawn().IsValid() && SM->HasAnyActiveCamera();
+    };
+
     return SNew(SHorizontalBox)
-    
-    // Single Capture button
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(0, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-        .ContentPadding(FMargin(5, 2))
-        .Text(FText::FromString("Capture This Pose"))
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([this]() { return OnCaptureImagesClicked(); })
-        .IsEnabled_Lambda([this]() {
-            if (!SelectionManager.IsValid()) return false;
-            auto SelectionManagerPin = SelectionManager.Pin();
-            if (!SelectionManagerPin.IsValid() || !SelectionManagerPin->GetSelectedFlashPawn().IsValid()) return false;
-            
-            return SelectionManagerPin->HasAnyActiveCamera();
-        })
-    ]
-    
-    // Auto Capture button
-    +SHorizontalBox::Slot()
-    .MaxWidth(180)
-    .Padding(FMargin(4, 0, 4, 0))
-    .HAlign(HAlign_Fill)
-    [
-        SAssignNew(AutoCaptureButton, SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-        .ContentPadding(FMargin(5, 2))
-        .Text_Lambda([this]() {
-            return bAutoCaptureInProgress ? 
-                FText::FromString("Stop Capture") :
-                FText::FromString("Capture All Poses");
-        })
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([this]() {
-            if (bAutoCaptureInProgress)
-            {
-                StopAutoCapture();
-                AutoCaptureButton->SetButtonStyle(&FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
-            }
-            else
-            {
-                StartAutoCapture();
-                AutoCaptureButton->SetButtonStyle(&FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger"));
-            }
-            return FReply::Handled();
-        })
-        .IsEnabled_Lambda([this]() {
-            if (!SelectionManager.IsValid()) return false;
-            auto SelectionManagerPin = SelectionManager.Pin();
-            if (!SelectionManagerPin.IsValid() || !SelectionManagerPin->GetSelectedFlashPawn().IsValid()) return false;
-
-            return SelectionManagerPin->HasAnyActiveCamera();
-        })
-    ];
-}
-
-// ============================================================================
-// DATASET CONFIGURATION
-// ============================================================================
-
-TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateDatasetConfigSection()
-{
-    return SNew(SVerticalBox)
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
         [
-            FVCCSimUIHelpers::CreateSectionHeader(TEXT("Dataset Configuration"))
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Capture Pose"),
+                FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                [this]() { return OnCaptureImagesClicked(); },
+                CanCapture,
+                TEXT("Capture all active camera channels at the FlashPawn's current pose"))
         ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
         [
-            FVCCSimUIHelpers::CreatePropertyRow(TEXT("Output Dir"),
-                SNew(SHorizontalBox)
-                +SHorizontalBox::Slot().FillWidth(1.f)
-                [
-                    SAssignNew(OutputDirTextBox, SEditableTextBox)
-                    .Text(FText::FromString(OutputDirectory))
-                    .OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type)
-                    {
-                        OutputDirectory = Text.ToString();
-                        SaveToConfigManager();
-                    })
-                ]
-                +SHorizontalBox::Slot().AutoWidth().Padding(FMargin(4, 0, 0, 0))
-                [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "FlatButton")
-                    .ContentPadding(FMargin(5, 2))
-                    .Text(FText::FromString(TEXT("...")))
-                    .OnClicked_Lambda([this]() { return OnBrowseOutputDirClicked(); })
-                ]
-            )
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            FVCCSimUIHelpers::CreatePropertyRow(TEXT("Scene Name"),
-                SAssignNew(SceneNameTextBox, SEditableTextBox)
-                .Text(FText::FromString(SceneName))
-                .OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type)
+            FVCCSimUIHelpers::CreateDynamicButton(
+                [this]() { return FText::FromString(bAutoCaptureInProgress ? TEXT("Stop Capture") : TEXT("Capture All")); },
+                FVCCSimUIHelpers::GetPrimaryButtonStyle(),
+                [this]() -> FReply
                 {
-                    SceneName = Text.ToString();
-                    SaveToConfigManager();
-                })
-            )
+                    if (bAutoCaptureInProgress)
+                    {
+                        StopAutoCapture();
+                        if (AutoCaptureButton.IsValid())
+                            AutoCaptureButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
+                    }
+                    else
+                    {
+                        StartAutoCapture();
+                        if (AutoCaptureButton.IsValid())
+                            AutoCaptureButton->SetButtonStyle(&FVCCSimUIHelpers::GetDangerButtonStyle());
+                    }
+                    return FReply::Handled();
+                },
+                CanCapture,
+                TEXT("Auto-step through every pose on the FlashPawn path and capture active channels"),
+                FMargin(10.f, 5.f),
+                &AutoCaptureButton)
         ];
 }
 
 // ============================================================================
-// LIGHTING SCHEDULE
+// LIGHTING SCHEDULE & SUN POSITION CALCULATOR
 // ============================================================================
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateLightingScheduleSection()
 {
     TSharedRef<SVerticalBox> Entries = SNew(SVerticalBox);
+
+    // Table header
+    Entries->AddSlot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 4.f))
+    [
+        SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("#"))).MinDesiredWidth(16.f)
+                .Font(FVCCSimUIHelpers::FontMicroLabel()).ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("Elev (°)")))
+                .Font(FVCCSimUIHelpers::FontMicroLabel()).ColorAndOpacity(FVCCSimUIHelpers::ColorTextSecondary())
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("Azim (°)")))
+                .Font(FVCCSimUIHelpers::FontMicroLabel()).ColorAndOpacity(FVCCSimUIHelpers::ColorTextSecondary())
+        ]
+        + SHorizontalBox::Slot().AutoWidth().Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("Apply"))).MinDesiredWidth(46.f).Justification(ETextJustify::Center)
+                .Font(FVCCSimUIHelpers::FontMicroLabel()).ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+        ]
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("On")))
+                .Font(FVCCSimUIHelpers::FontMicroLabel()).ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+        ]
+    ];
+
     for (int32 i = 0; i < NumLightingConditions; ++i)
     {
-        Entries->AddSlot().AutoHeight().Padding(FMargin(0, 1))
+        Entries->AddSlot().AutoHeight().Padding(FMargin(0.f, 2.f))
         [
             CreateLightingEntry(i)
         ];
     }
 
-    return FVCCSimUIHelpers::CreateCollapsibleSection(TEXT("Lighting Schedule"),
+    return FVCCSimUIHelpers::CreateCollapsibleCard(
+        TEXT("Lighting Schedule & Sun Calc"),
         SNew(SVerticalBox)
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-            .BorderBackgroundColor(FColor(20, 40, 80, 255))
-            .Padding(FMargin(6, 3))
-            [
-                Entries
-            ]
+            FVCCSimUIHelpers::CreateWell(Entries, FMargin(8.f, 6.f))
         ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [ CreateSunPositionCalculatorWidget() ],
-        bLightingScheduleExpanded);
-}
-
-TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateSunPositionCalculatorWidget()
-{
-    auto MakeInlineSpinBoxFloat = [this](
-        const FString& LabelText,
-        TSharedPtr<SNumericEntryBox<float>>& SpinBoxPtr,
-        TOptional<float>& ValueOpt,
-        float& Var,
-        float MinVal, float MaxVal, float Delta) -> TSharedRef<SWidget>
-    {
-        return SNew(SHorizontalBox)
-            +SHorizontalBox::Slot().MaxWidth(76).VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-            [
-                SNew(STextBlock)
-                .Text(FText::FromString(LabelText))
-                .ColorAndOpacity(FLinearColor(0.85f, 0.85f, 0.85f))
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            ]
-            +SHorizontalBox::Slot().FillWidth(1.f)
-            [
-                SNew(SBorder)
-                .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                .BorderBackgroundColor(FColor(5, 5, 5, 255))
-                .Padding(4, 0)
-                [
-                    SAssignNew(SpinBoxPtr, SNumericEntryBox<float>)
-                    .Value_Lambda([&ValueOpt]() { return ValueOpt; })
-                    .MinValue(MinVal).MaxValue(MaxVal).Delta(Delta).AllowSpin(false)
-                    .OnValueChanged_Lambda([&ValueOpt, &Var, MinVal, MaxVal](float Val)
-                    {
-                        Val = FMath::Clamp(Val, MinVal, MaxVal);
-                        Var = Val;
-                        ValueOpt = Val;
-                    })
-                ]
-            ];
-    };
-
-    auto MakeInlineSpinBoxInt = [this](
-        const FString& LabelText,
-        TSharedPtr<SNumericEntryBox<int32>>& SpinBoxPtr,
-        TOptional<int32>& ValueOpt,
-        int32& Var,
-        int32 MinVal, int32 MaxVal, int32 Delta) -> TSharedRef<SWidget>
-    {
-        return SNew(SHorizontalBox)
-            +SHorizontalBox::Slot().MaxWidth(40).VAlign(VAlign_Center).Padding(FMargin(0, 0, 2, 0))
-            [
-                SNew(STextBlock)
-                .Text(FText::FromString(LabelText))
-                .ColorAndOpacity(FLinearColor(0.85f, 0.85f, 0.85f))
-                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
-            ]
-            +SHorizontalBox::Slot().FillWidth(1.f)
-            [
-                SNew(SBorder)
-                .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                .BorderBackgroundColor(FColor(5, 5, 5, 255))
-                .Padding(4, 0)
-                [
-                    SAssignNew(SpinBoxPtr, SNumericEntryBox<int32>)
-                    .Value_Lambda([&ValueOpt]() { return ValueOpt; })
-                    .MinValue(MinVal).MaxValue(MaxVal).Delta(Delta).AllowSpin(false)
-                    .OnValueChanged_Lambda([&ValueOpt, &Var, MinVal, MaxVal](int32 Val)
-                    {
-                        Val = FMath::Clamp(Val, MinVal, MaxVal);
-                        Var = Val;
-                        ValueOpt = Val;
-                    })
-                ]
-            ];
-    };
-
-    return SNew(SBorder)
-    .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-    .BorderBackgroundColor(FColor(35, 20, 55, 255))
-    .Padding(FMargin(6, 4))
-    [
-        SNew(SVerticalBox)
-
-        +SVerticalBox::Slot().AutoHeight()
+        + SVerticalBox::Slot().AutoHeight()
         [
-            SNew(STextBlock)
-            .Text(FText::FromString(TEXT("Sun Position Calculator")))
-            .ColorAndOpacity(FLinearColor(0.75f, 0.5f, 1.f))
-            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9))
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            MakeInlineSpinBoxFloat(TEXT("Latitude"),
-                SunCalcLatSpinBox, SunCalcLatValue, SunCalcLatitude, -90.f, 90.f, 0.1f)
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            MakeInlineSpinBoxFloat(TEXT("Longitude"),
-                SunCalcLonSpinBox, SunCalcLonValue, SunCalcLongitude, -180.f, 180.f, 0.1f)
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            MakeInlineSpinBoxFloat(TEXT("TZ (UTC±)"),
-                SunCalcTZSpinBox, SunCalcTZValue, SunCalcTimeZone, -12.f, 14.f, 0.5f)
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            SNew(SHorizontalBox)
-
-            +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-            [
-                MakeInlineSpinBoxInt(TEXT("Year"),
-                    SunCalcYearSpinBox, SunCalcYearValue, SunCalcYear, 1900, 2100, 1)
-            ]
-
-            +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-            [
-                MakeInlineSpinBoxInt(TEXT("Month"),
-                    SunCalcMonthSpinBox, SunCalcMonthValue, SunCalcMonth, 1, 12, 1)
-            ]
-
-            +SHorizontalBox::Slot().FillWidth(1.f)
-            [
-                MakeInlineSpinBoxInt(TEXT("Day"),
-                    SunCalcDaySpinBox, SunCalcDayValue, SunCalcDay, 1, 31, 1)
-            ]
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            SNew(SHorizontalBox)
-
-            +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 4, 0))
-            [
-                MakeInlineSpinBoxInt(TEXT("Hour"),
-                    SunCalcHourSpinBox, SunCalcHourValue, SunCalcHour, 0, 23, 1)
-            ]
-
-            +SHorizontalBox::Slot().FillWidth(1.f)
-            [
-                MakeInlineSpinBoxInt(TEXT("Minute"),
-                    SunCalcMinuteSpinBox, SunCalcMinuteValue, SunCalcMinute, 0, 59, 5)
-            ]
-        ]
-
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
-        [
-            SNew(SHorizontalBox)
-
-            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-            [
-                SNew(STextBlock)
-                .Text(FText::FromString(TEXT("Fill slot")))
-                .ColorAndOpacity(FLinearColor(0.6f, 0.6f, 0.6f))
-                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8))
-            ]
-
-            +SHorizontalBox::Slot().MaxWidth(48).Padding(FMargin(0, 0, 6, 0))
-            [
-                SNew(SBorder)
-                .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-                .BorderBackgroundColor(FColor(5, 5, 5, 255))
-                .Padding(2, 0)
-                [
-                    SAssignNew(SunCalcFillSlotSpinBox, SNumericEntryBox<int32>)
-                    .Value_Lambda([this]() { return SunCalcFillSlotValue; })
-                    .MinValue(1).MaxValue(NumLightingConditions).Delta(1).AllowSpin(false)
-                    .ToolTipText(FText::FromString(TEXT("Target slot index (1-5)")))
-                    .OnValueChanged_Lambda([this](int32 Val)
-                    {
-                        SunCalcFillSlot      = Val;
-                        SunCalcFillSlotValue = Val;
-                    })
-                ]
-            ]
-
-            +SHorizontalBox::Slot().AutoWidth().Padding(FMargin(0, 0, 8, 0))
-            [
-                SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-                .ContentPadding(FMargin(6, 2))
-                .Text(FText::FromString(TEXT("Slot")))
-                .ToolTipText(FText::FromString(TEXT("Write computed Elevation/Azimuth into the chosen slot")))
-                .OnClicked_Lambda([this]() { return OnFillFromSunPositionClicked(); })
-            ]
-
-            +SHorizontalBox::Slot().AutoWidth()
-            [
-                SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-                .ContentPadding(FMargin(8, 2))
-                .Text(FText::FromString(TEXT("Calculate")))
-                .ToolTipText(FText::FromString(TEXT("Compute sun position and apply to Directional Light")))
-                .OnClicked_Lambda([this]() { return OnCalculateSunPositionClicked(); })
-            ]
-        ]
-    ];
+            CreateSunPositionCalculatorWidget()
+        ],
+        bLightingScheduleExpanded,
+        FVCCSimUIHelpers::CreateStatusBadge(
+            [this]()
+            {
+                int32 Selected = 0;
+                for (int32 i = 0; i < NumLightingConditions; ++i)
+                    if (bLightingSelected[i]) ++Selected;
+                return FText::FromString(FString::Printf(TEXT("%d / %d batch"), Selected, NumLightingConditions));
+            },
+            [this]()
+            {
+                for (int32 i = 0; i < NumLightingConditions; ++i)
+                    if (bLightingSelected[i]) return FVCCSimUIHelpers::ColorAmber();
+                return FVCCSimUIHelpers::ColorTextMuted();
+            }));
 }
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateLightingEntry(int32 Index)
 {
     return SNew(SHorizontalBox)
-
-    +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
-    [
-        SNew(STextBlock)
-        .Text(FText::FromString(FString::Printf(TEXT("%d"), Index + 1)))
-        .ColorAndOpacity(FLinearColor(0.6f, 0.6f, 0.6f))
-        .MinDesiredWidth(18.f)
-    ]
-
-    +SHorizontalBox::Slot().MaxWidth(80).Padding(FMargin(0, 0, 2, 0))
-    [
-        SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(FColor(5, 5, 5, 255))
-        .Padding(2, 0)
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(FString::Printf(TEXT("%d"), Index + 1)))
+            .Font(FVCCSimUIHelpers::FontMono())
+            .ColorAndOpacity(FVCCSimUIHelpers::ColorTextMuted())
+            .MinDesiredWidth(16.f)
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
         [
             SAssignNew(LightingElevationSpinBox[Index], SNumericEntryBox<float>)
+            .Font(FVCCSimUIHelpers::FontLabel())
+            .MinDesiredValueWidth(36.f)
             .Value_Lambda([this, Index]() { return LightingElevationValue[Index]; })
             .MinValue(0.f).MaxValue(90.f).Delta(1.f).AllowSpin(false)
             .ToolTipText(FText::FromString(TEXT("Sun elevation (°)")))
@@ -965,16 +636,11 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateLightingEntry(int32 Inde
                 SaveToConfigManager();
             })
         ]
-    ]
-
-    +SHorizontalBox::Slot().MaxWidth(80).Padding(FMargin(0, 0, 4, 0))
-    [
-        SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(FColor(5, 5, 5, 255))
-        .Padding(2, 0)
+        + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
         [
             SAssignNew(LightingAzimuthSpinBox[Index], SNumericEntryBox<float>)
+            .Font(FVCCSimUIHelpers::FontLabel())
+            .MinDesiredValueWidth(36.f)
             .Value_Lambda([this, Index]() { return LightingAzimuthValue[Index]; })
             .MinValue(0.f).MaxValue(360.f).Delta(5.f).AllowSpin(false)
             .ToolTipText(FText::FromString(TEXT("Sun azimuth (°)")))
@@ -985,148 +651,278 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateLightingEntry(int32 Inde
                 SaveToConfigManager();
             })
         ]
-    ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+        [
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Apply"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this, Index]() { return OnApplyLightingClicked(Index); },
+                nullptr,
+                TEXT("Apply this sun elevation & azimuth to the scene"),
+                FMargin(8.f, 3.f))
+        ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        [
+            SNew(SCheckBox)
+            .IsChecked_Lambda([this, Index]()
+            {
+                return bLightingSelected[Index] ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+            })
+            .OnCheckStateChanged_Lambda([this, Index](ECheckBoxState State)
+            {
+                bLightingSelected[Index] = (State == ECheckBoxState::Checked);
+                SaveToConfigManager();
+            })
+            .ToolTipText(FText::FromString(TEXT("Include this lighting slot in batch Capture Dataset")))
+        ];
+}
 
-    +SHorizontalBox::Slot().MaxWidth(80).HAlign(HAlign_Fill)
-    [
-        SNew(SButton)
-        .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-        .ContentPadding(FMargin(4, 2))
-        .Text(FText::FromString(TEXT("Apply")))
-        .ToolTipText(FText::FromString(TEXT("Apply this lighting condition to the scene")))
-        .OnClicked_Lambda([this, Index]() { return OnApplyLightingClicked(Index); })
-    ]
+TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateSunPositionCalculatorWidget()
+{
+    return FVCCSimUIHelpers::CreateWell(
+        SNew(SVerticalBox)
 
-    +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(6, 0, 0, 0))
-    [
-        SNew(SCheckBox)
-        .IsChecked_Lambda([this, Index]()
-        {
-            return bLightingSelected[Index] ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
-        })
-        .OnCheckStateChanged_Lambda([this, Index](ECheckBoxState State)
-        {
-            bLightingSelected[Index] = (State == ECheckBoxState::Checked);
-            SaveToConfigManager();
-        })
-        .ToolTipText(FText::FromString(TEXT("Include this lighting condition in batch Capture Dataset")))
-    ];
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("SUN POSITION CALCULATOR")))
+            .Font(FVCCSimUIHelpers::FontSubHeader())
+            .ColorAndOpacity(FVCCSimUIHelpers::ColorAmber())
+        ]
+
+        // Lat / Lon / TZ
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Lat"), SunCalcLatSpinBox, SunCalcLatValue, SunCalcLatitude, -90.f, 90.f, 0.1f, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(2.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("Lon"), SunCalcLonSpinBox, SunCalcLonValue, SunCalcLongitude, -180.f, 180.f, 0.1f, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.75f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldFloat(
+                    TEXT("UTC±"), SunCalcTZSpinBox, SunCalcTZValue, SunCalcTimeZone, -12.f, 14.f, 0.5f, false)
+            ]
+        ]
+
+        // Year / Month / Day
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.2f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Year"), SunCalcYearSpinBox, SunCalcYearValue, SunCalcYear, 1900, 2100, 1, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.9f).Padding(FMargin(2.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Month"), SunCalcMonthSpinBox, SunCalcMonthValue, SunCalcMonth, 1, 12, 1, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.9f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Day"), SunCalcDaySpinBox, SunCalcDayValue, SunCalcDay, 1, 31, 1, false)
+            ]
+        ]
+
+        // Hour / Minute / Target Slot
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Hour"), SunCalcHourSpinBox, SunCalcHourValue, SunCalcHour, 0, 23, 1, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(2.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Min"), SunCalcMinuteSpinBox, SunCalcMinuteValue, SunCalcMinute, 0, 59, 5, false)
+            ]
+            + SHorizontalBox::Slot().FillWidth(0.9f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateNumericFieldInt(
+                    TEXT("Slot #"), SunCalcFillSlotSpinBox, SunCalcFillSlotValue, SunCalcFillSlot,
+                    1, NumLightingConditions, 1, false, TEXT("Target lighting slot (1–5)"))
+            ]
+        ]
+
+        // Actions
+        + SVerticalBox::Slot().AutoHeight()
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Fill Slot"),
+                    FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                    [this]() { return OnFillFromSunPositionClicked(); },
+                    nullptr,
+                    TEXT("Write computed Elevation/Azimuth into the target slot"),
+                    FMargin(8.f, 4.f))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.2f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
+            [
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Calculate & Apply"),
+                    FVCCSimUIHelpers::GetPrimaryButtonStyle(),
+                    [this]() { return OnCalculateSunPositionClicked(); },
+                    nullptr,
+                    TEXT("Compute sun elevation/azimuth and apply immediately to Directional Light"),
+                    FMargin(8.f, 4.f))
+            ]
+        ],
+        FMargin(8.f, 7.f));
 }
 
 // ============================================================================
-// DATASET CAPTURE
+// DATASET OUTPUT & CAPTURE
 // ============================================================================
+
+TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateDatasetConfigSection()
+{
+    return SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 6.f))
+        [
+            FVCCSimUIHelpers::CreateLabeledField(
+                TEXT("Output Directory"),
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+                [
+                    SAssignNew(OutputDirTextBox, SEditableTextBox)
+                    .Font(FVCCSimUIHelpers::FontMono())
+                    .Text(FText::FromString(OutputDirectory))
+                    .OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type)
+                    {
+                        OutputDirectory = Text.ToString();
+                        SaveToConfigManager();
+                    })
+                ]
+                + SHorizontalBox::Slot().AutoWidth()
+                [
+                    FVCCSimUIHelpers::CreateActionButton(
+                        TEXT("..."),
+                        FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                        [this]() { return OnBrowseOutputDirClicked(); },
+                        nullptr,
+                        TEXT("Browse output directory"),
+                        FMargin(8.f, 3.f))
+                ])
+        ]
+        + SVerticalBox::Slot().AutoHeight()
+        [
+            FVCCSimUIHelpers::CreateLabeledField(
+                TEXT("Scene Name"),
+                SAssignNew(SceneNameTextBox, SEditableTextBox)
+                .Font(FVCCSimUIHelpers::FontLabel())
+                .Text(FText::FromString(SceneName))
+                .OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type)
+                {
+                    SceneName = Text.ToString();
+                    SaveToConfigManager();
+                }))
+        ];
+}
 
 TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateDatasetCaptureSection()
 {
     return SNew(SVerticalBox)
 
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        // Output toggle chips
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            FVCCSimUIHelpers::CreateSectionHeader(TEXT("Dataset Capture"))
+            SNew(SWrapBox)
+            .UseAllottedSize(true)
+            .InnerSlotPadding(FVector2D(5.f, 5.f))
+
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Photos"),
+                    TEXT("Capture active camera channels for every FlashPawn pose. Off = export GT mesh only."),
+                    [this]() { return bOutputImages; },
+                    [this]() { bOutputImages = !bOutputImages; SaveToConfigManager(); },
+                    [this]() { return !bDatasetCaptureInProgress; },
+                    nullptr, /*bUseSuccessAccent=*/true)
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Mesh"),
+                    TEXT("Export GT mesh (gt_materials) for enabled target actors after capturing."),
+                    [this]() { return bOutputMesh; },
+                    [this]() { bOutputMesh = !bOutputMesh; SaveToConfigManager(); },
+                    [this]() { return !bDatasetCaptureInProgress; },
+                    nullptr, /*bUseSuccessAccent=*/true)
+            ]
+            + SWrapBox::Slot()
+            [
+                FVCCSimUIHelpers::CreateToggleChip(
+                    TEXT("Reuse GT"),
+                    TEXT("Reuse lighting-independent GT channels (BaseColor / MatProps / Normal / gt_materials) across lighting windows."),
+                    [this]() { return bUseCaptureReuse; },
+                    [this]() { bUseCaptureReuse = !bUseCaptureReuse; SaveToConfigManager(); },
+                    [this]() { return !bDatasetCaptureInProgress; })
+            ]
         ]
 
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        // Hero Capture + Resume buttons
+        + SVerticalBox::Slot()
+        .AutoHeight()
+        .Padding(FMargin(0.f, 0.f, 0.f, 5.f))
         [
             SNew(SHorizontalBox)
-            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 8, 0))
+            + SHorizontalBox::Slot().FillWidth(1.6f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
             [
-                SNew(SCheckBox)
-                .ToolTipText(FText::FromString(TEXT(
-                    "Capture RGB / BaseColor / MatProps / Normal images for every FlashPawn pose. "
-                    "Off = skip image capture and only export the GT mesh.")))
-                .IsEnabled_Lambda([this]() { return !bDatasetCaptureInProgress; })
-                .IsChecked_Lambda([this]() { return bOutputImages ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bOutputImages = (S == ECheckBoxState::Checked); SaveToConfigManager(); })
-                [
-                    SNew(STextBlock).Text(FText::FromString(TEXT("Photos")))
-                ]
+                FVCCSimUIHelpers::CreateDynamicButton(
+                    [this]()
+                    {
+                        return FText::FromString(bDatasetCaptureInProgress
+                            ? TEXT("Stop Capture")
+                            : TEXT("Capture Dataset"));
+                    },
+                    FVCCSimUIHelpers::GetSuccessButtonStyle(),
+                    [this]() { return OnCaptureDatasetClicked(); },
+                    [this]()
+                    {
+                        return bDatasetCaptureInProgress
+                            || (!OutputDirectory.IsEmpty() && (bOutputImages || bOutputMesh));
+                    },
+                    TEXT("Run dataset capture into <Output>/<Scene>/captures/capture_<timestamp>. "
+                         "Batch-captures all checked lighting slots if any are enabled."),
+                    FMargin(10.f, 6.f))
             ]
-            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 8, 0))
+            + SHorizontalBox::Slot().FillWidth(0.8f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
             [
-                SNew(SCheckBox)
-                .ToolTipText(FText::FromString(TEXT(
-                    "Export the GT mesh (gt_materials) for the enabled target actors after capturing. "
-                    "Reused from a previous capture when unchanged. Off = skip mesh export.")))
-                .IsEnabled_Lambda([this]() { return !bDatasetCaptureInProgress; })
-                .IsChecked_Lambda([this]() { return bOutputMesh ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bOutputMesh = (S == ECheckBoxState::Checked); SaveToConfigManager(); })
-                [
-                    SNew(STextBlock).Text(FText::FromString(TEXT("Mesh")))
-                ]
-            ]
-            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 8, 0))
-            [
-                SNew(SCheckBox)
-                .ToolTipText(FText::FromString(TEXT(
-                    "Reuse lighting-independent GT channels (BaseColor / MatProps / Normal / gt_materials) "
-                    "from a matching earlier capture, so later lighting windows only re-shoot RGB. "
-                    "Off = every lighting window captures the full channel set (complete, self-contained dataset).")))
-                .IsEnabled_Lambda([this]() { return !bDatasetCaptureInProgress; })
-                .IsChecked_Lambda([this]() { return bUseCaptureReuse ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bUseCaptureReuse = (S == ECheckBoxState::Checked); SaveToConfigManager(); })
-                [
-                    SNew(STextBlock).Text(FText::FromString(TEXT("Reuse")))
-                ]
-            ]
-            +SHorizontalBox::Slot().FillWidth(1.f)
-            [
-                SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
-                .ContentPadding(FMargin(5, 2))
-                .Text_Lambda([this]()
-                {
-                    return bDatasetCaptureInProgress
-                        ? FText::FromString(TEXT("Stop Capture"))
-                        : FText::FromString(TEXT("Capture"));
-                })
-                .ToolTipText(FText::FromString(
-                    TEXT("Writes poses.txt + intrinsics.json + lighting.json and captures "
-                         "whatever camera channels are checked in Object Selection for every pose on "
-                         "the FlashPawn path into a new <Output>/<Scene>/captures/capture_<timestamp> "
-                         "directory. Apply the desired lighting first; click again after changing "
-                         "lighting to add another capture window. Photos / Mesh checkboxes pick "
-                         "which outputs are written. Click again while running to stop "
-                         "(the partial output is kept — use Resume to continue it).")))
-                .IsEnabled_Lambda([this]()
-                {
-                    return bDatasetCaptureInProgress
-                        || (!OutputDirectory.IsEmpty() && (bOutputImages || bOutputMesh));
-                })
-                .OnClicked_Lambda([this]() { return OnCaptureDatasetClicked(); })
-            ]
-            +SHorizontalBox::Slot().AutoWidth().Padding(FMargin(4, 0, 0, 0))
-            [
-                SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-                .ContentPadding(FMargin(5, 2))
-                .Text(FText::FromString(TEXT("Resume")))
-                .ToolTipText(FText::FromString(
-                    TEXT("Continue the last dataset capture that was stopped or interrupted by a crash "
-                         "(reads <Scene>/captures/capture_session.json). Skips poses and lighting "
-                         "windows already on disk, re-shoots the last pose as a safety measure, and "
-                         "finishes the rest. Requires the same FlashPawn path and scene as the "
-                         "interrupted run. Enabled only when a resumable capture exists.")))
-                .IsEnabled_Lambda([this]() { return HasResumableCapture(); })
-                .OnClicked_Lambda([this]() { return OnResumeCaptureClicked(); })
+                FVCCSimUIHelpers::CreateActionButton(
+                    TEXT("Resume"),
+                    FVCCSimUIHelpers::GetPrimaryButtonStyle(),
+                    [this]() { return OnResumeCaptureClicked(); },
+                    [this]() { return HasResumableCapture(); },
+                    TEXT("Continue the last interrupted dataset capture from capture_session.json"),
+                    FMargin(8.f, 6.f))
             ]
         ]
 
-        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        // Textured Mesh Export
+        + SVerticalBox::Slot()
+        .AutoHeight()
         [
-            SNew(SButton)
-            .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
-            .ContentPadding(FMargin(5, 2))
-            .HAlign(HAlign_Center)
-            .Text(FText::FromString(TEXT("Export Textured Mesh")))
-            .ToolTipText(FText::FromString(
-                TEXT("Export the enabled target actors as one glTF scene with baked material textures "
-                     "(base color / metallic-roughness / normal / emissive) into "
-                     "<Output>/<Scene>/textured_mesh/scene.gltf. Each actor is a node carrying its "
-                     "world transform; repeated meshes and materials are stored once and shared. "
-                     "Independent of Dataset Capture and of the geometry-only gt_materials export. "
-                     "The editor is blocked until the export finishes.")))
-            .IsEnabled_Lambda([this]() { return !bDatasetCaptureInProgress && !OutputDirectory.IsEmpty(); })
-            .OnClicked_Lambda([this]() { return OnExportTexturedMeshClicked(); })
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Export Textured Mesh (glTF)"),
+                FVCCSimUIHelpers::GetSecondaryButtonStyle(),
+                [this]() { return OnExportTexturedMeshClicked(); },
+                [this]() { return !bDatasetCaptureInProgress && !OutputDirectory.IsEmpty(); },
+                TEXT("Export enabled target actors as one glTF scene with baked material textures into <Output>/<Scene>/textured_mesh/scene.gltf"),
+                FMargin(10.f, 5.f))
         ];
 }

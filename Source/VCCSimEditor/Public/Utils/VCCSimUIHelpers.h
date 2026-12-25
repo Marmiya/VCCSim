@@ -20,184 +20,183 @@
 #include "CoreMinimal.h"
 #include "Widgets/SWidget.h"
 #include "Widgets/Input/SNumericEntryBox.h"
-#include "Widgets/Layout/SExpandableArea.h"
-#include "Styling/AppStyle.h"
+#include "Styling/SlateTypes.h"
 
 /**
- * Common UI helper functions for VCCSim editor panels
- * Provides consistent styling and behavior across all panel implementations
+ * Unified Slate design system and widget factory for all VCCSim Editor panels.
+ * Provides consistent dark obsidian surfaces, rounded cards, pill toggle chips,
+ * adaptive micro-fields, and button styles that stay crisp at any sidebar width.
  */
 class VCCSIMEDITOR_API FVCCSimUIHelpers
 {
 public:
     // ============================================================================
-    // LAYOUT HELPER FUNCTIONS
+    // DESIGN TOKENS — COLORS & TYPOGRAPHY
     // ============================================================================
-    
-    /**
-     * Creates a horizontal property row with label and content
-     * @param Label - Text label for the property
-     * @param Content - Widget content for the property value
-     * @return Configured horizontal box widget
-     */
-    static TSharedRef<SWidget> CreatePropertyRow(const FString& Label, TSharedRef<SWidget> Content);
-    
-    /**
-     * Creates a visual separator line between sections
-     * @return Configured separator widget
-     */
+
+    static FLinearColor ColorCanvas();
+    static FLinearColor ColorHeader();
+    static FLinearColor ColorCard();
+    static FLinearColor ColorWell();
+    static FLinearColor ColorBorder();
+    static FLinearColor ColorDivider();
+
+    static FLinearColor ColorAccent();
+    static FLinearColor ColorSuccess();
+    static FLinearColor ColorDanger();
+    static FLinearColor ColorAmber();
+
+    static FLinearColor ColorTextPrimary();
+    static FLinearColor ColorTextSecondary();
+    static FLinearColor ColorTextMuted();
+
+    static FSlateFontInfo FontTitle();
+    static FSlateFontInfo FontCardTitle();
+    static FSlateFontInfo FontSubHeader();
+    static FSlateFontInfo FontLabel();
+    static FSlateFontInfo FontMicroLabel();
+    static FSlateFontInfo FontButton();
+    static FSlateFontInfo FontMono();
+
+    // ============================================================================
+    // DESIGN TOKENS — BRUSHES & BUTTON STYLES
+    // ============================================================================
+
+    static const FSlateBrush* GetCanvasBrush();
+    static const FSlateBrush* GetHeaderBrush();
+    static const FSlateBrush* GetCardBrush();
+    static const FSlateBrush* GetWellBrush();
+    static const FSlateBrush* GetDividerBrush();
+    static const FSlateBrush* GetSegmentedTrackBrush();
+
+    static const FSlateBrush* GetPillNeutralBrush();
+    static const FSlateBrush* GetPillAccentBrush();
+    static const FSlateBrush* GetPillSuccessBrush();
+    static const FSlateBrush* GetPillAmberBrush();
+    static const FSlateBrush* GetPillDisabledBrush();
+
+    static const FButtonStyle& GetSecondaryButtonStyle();
+    static const FButtonStyle& GetPrimaryButtonStyle();
+    static const FButtonStyle& GetSuccessButtonStyle();
+    static const FButtonStyle& GetDangerButtonStyle();
+    static const FButtonStyle& GetGhostButtonStyle();
+    static const FButtonStyle& GetChipButtonStyle();
+    static const FButtonStyle& GetTabActiveButtonStyle();
+    static const FButtonStyle& GetTabInactiveButtonStyle();
+
+    // ============================================================================
+    // LAYOUT & CONTAINER PRIMITIVES
+    // ============================================================================
+
     static TSharedRef<SWidget> CreateSeparator();
-    
-    /**
-     * Creates an expandable/collapsible section with header and content
-     * @param Title - Section title text
-     * @param Content - Section content widget
-     * @param bExpanded - Reference to expansion state variable
-     * @return Configured expandable area widget
-     */
-    static TSharedRef<SWidget> CreateCollapsibleSection(const FString& Title, TSharedRef<SWidget> Content, bool& bExpanded);
-    
-    /**
-     * Creates a styled section header
-     * @param Title - Header title text
-     * @return Configured section header widget
-     */
     static TSharedRef<SWidget> CreateSectionHeader(const FString& Title);
-    
-    /**
-     * Creates a styled section content container
-     * @param Content - Content to wrap
-     * @return Configured section content widget
-     */
-    static TSharedRef<SWidget> CreateSectionContent(TSharedRef<SWidget> Content);
-    
-    // ============================================================================
-    // NUMERIC ENTRY HELPER FUNCTIONS
-    // ============================================================================
-    
-    /**
-     * Creates a numeric property row for int32 values
-     * @param Label - Property label text
-     * @param SpinBox - Reference to spinbox widget pointer (will be assigned)
-     * @param Value - Reference to TOptional value storage
-     * @param ActualVariable - Reference to actual variable to update
-     * @param MinValue - Minimum allowed value
-     * @param DeltaValue - Step increment value
-     * @return Configured numeric property row widget
-     */
-    static TSharedRef<SWidget> CreateNumericPropertyRowInt32(
+    static TSharedRef<SWidget> CreateWell(TSharedRef<SWidget> Content, const FMargin& Padding = FMargin(6.f, 4.f));
+
+    /** Non-collapsible rounded card with crisp title header and optional right-aligned badge/widget. */
+    static TSharedRef<SWidget> CreateCard(
+        const FString& Title,
+        TSharedRef<SWidget> Content,
+        TSharedPtr<SWidget> HeaderRight = nullptr);
+
+    /** Collapsible rounded card with smooth header toggle and optional right-aligned badge/widget. */
+    static TSharedRef<SWidget> CreateCollapsibleCard(
+        const FString& Title,
+        TSharedRef<SWidget> Content,
+        bool& bExpanded,
+        TSharedPtr<SWidget> HeaderRight = nullptr);
+
+    /** Compact rounded pill badge (for status indicators, counts, and readouts). */
+    static TSharedRef<SWidget> CreateStatusBadge(
+        TFunction<FText()> TextFn,
+        TFunction<FLinearColor()> AccentColorFn);
+
+    /** Compact inline horizontal property row (AutoWidth label + FillWidth content). */
+    static TSharedRef<SWidget> CreatePropertyRow(
         const FString& Label,
-        TSharedPtr<SNumericEntryBox<int32>>& SpinBox,
-        TOptional<int32>& Value,
-        int32& ActualVariable,
-        int32 MinValue,
-        int32 DeltaValue);
-    
+        TSharedRef<SWidget> Content,
+        float MinLabelWidth = 0.f);
+
     /**
-     * Creates a numeric property row for float values
-     * @param Label - Property label text
-     * @param SpinBox - Reference to spinbox widget pointer (will be assigned)
-     * @param Value - Reference to TOptional value storage
-     * @param ActualVariable - Reference to actual variable to update
-     * @param MinValue - Minimum allowed value
-     * @param DeltaValue - Step increment value
-     * @return Configured numeric property row widget
+     * Vertical micro-field: subtle uppercase/muted label stacked above a full-width control.
+     * Prevents horizontal clipping in 2- or 3-column grids even inside narrow docked sidebars.
      */
-    static TSharedRef<SWidget> CreateNumericPropertyRowFloat(
+    static TSharedRef<SWidget> CreateLabeledField(
+        const FString& Label,
+        TSharedRef<SWidget> Content,
+        const FString& ToolTip = FString(),
+        TFunction<bool()> IsEnabledFn = nullptr);
+
+    // ============================================================================
+    // INPUT & ACTION WIDGETS
+    // ============================================================================
+
+    /** Vertical micro-field wrapping a float SNumericEntryBox inside a clean recessed well. */
+    static TSharedRef<SWidget> CreateNumericFieldFloat(
         const FString& Label,
         TSharedPtr<SNumericEntryBox<float>>& SpinBox,
         TOptional<float>& Value,
         float& ActualVariable,
         float MinValue,
-        float DeltaValue);
-    
-    /**
-     * Template function for creating generic numeric property rows
-     * @param Label - Property label text
-     * @param SpinBox - Reference to spinbox widget pointer (will be assigned)
-     * @param Value - Reference to TOptional value storage
-     * @param MinValue - Minimum allowed value
-     * @param MaxValue - Maximum allowed value
-     * @param DeltaValue - Step increment value
-     * @param OnValueChanged - Optional callback for value changes
-     * @return Configured numeric property row widget
-     */
-    template<typename T>
-    static TSharedRef<SWidget> CreateNumericPropertyRow(
+        float MaxValue,
+        float DeltaValue,
+        bool bAllowSpin = true,
+        const FString& ToolTip = FString(),
+        TFunction<void(float)> OnCommitOrChange = nullptr,
+        TFunction<bool()> IsEnabledFn = nullptr);
+
+    /** Vertical micro-field wrapping an int32 SNumericEntryBox inside a clean recessed well. */
+    static TSharedRef<SWidget> CreateNumericFieldInt(
         const FString& Label,
-        TSharedPtr<SNumericEntryBox<T>>& SpinBox,
-        TOptional<T>& Value,
-        T MinValue,
-        T MaxValue,
-        T DeltaValue,
-        TFunction<void(T)> OnValueChanged = nullptr);
-    
-    // ============================================================================
-    // NOTIFICATION HELPER FUNCTIONS
-    // ============================================================================
-    
+        TSharedPtr<SNumericEntryBox<int32>>& SpinBox,
+        TOptional<int32>& Value,
+        int32& ActualVariable,
+        int32 MinValue,
+        int32 MaxValue,
+        int32 DeltaValue,
+        bool bAllowSpin = true,
+        const FString& ToolTip = FString(),
+        TFunction<void(int32)> OnCommitOrChange = nullptr,
+        TFunction<bool()> IsEnabledFn = nullptr);
+
     /**
-     * Shows a notification message to the user
-     * @param Message - The message text to display
-     * @param bIsError - Whether this is an error notification (changes icon and styling)
+     * Modern interactive pill toggle chip (ideal inside SWrapBox).
+     * Shows a crisp status dot + label with 3 states: active (accent/emerald), inactive (slate),
+     * and unavailable/disabled (dimmed).
      */
+    static TSharedRef<SWidget> CreateToggleChip(
+        const FString& Label,
+        const FString& ToolTip,
+        TFunction<bool()> IsCheckedFn,
+        TFunction<void()> OnToggleFn,
+        TFunction<bool()> IsEnabledFn = nullptr,
+        TFunction<bool()> IsAvailableFn = nullptr,
+        bool bUseSuccessAccent = false);
+
+    /** Centered, rounded action button with consistent padding and typography. */
+    static TSharedRef<SWidget> CreateActionButton(
+        const FString& Label,
+        const FButtonStyle& Style,
+        TFunction<FReply()> OnClicked,
+        TFunction<bool()> IsEnabledFn = nullptr,
+        const FString& ToolTip = FString(),
+        const FMargin& Padding = FMargin(10.f, 5.f));
+
+    /** Action button whose text and enabled state update dynamically. */
+    static TSharedRef<SWidget> CreateDynamicButton(
+        TFunction<FText()> TextFn,
+        const FButtonStyle& Style,
+        TFunction<FReply()> OnClicked,
+        TFunction<bool()> IsEnabledFn = nullptr,
+        const FString& ToolTip = FString(),
+        const FMargin& Padding = FMargin(10.f, 5.f),
+        TSharedPtr<SButton>* OutButton = nullptr);
+
+    // ============================================================================
+    // NOTIFICATIONS
+    // ============================================================================
+
     static void ShowNotification(const FString& Message, bool bIsError = false);
-    
-    // ============================================================================
-    // STYLING CONSTANTS
-    // ============================================================================
-    
-    /** Standard property label color */
-    static const FColor PropertyLabelColor;
-    
-    /** Standard section background color */
-    static const FColor SectionBackgroundColor;
-    
-    /** Standard separator color */
-    static const FColor SeparatorColor;
-    
-    /** Standard section header background color */
-    static const FColor SectionHeaderBackgroundColor;
 
 private:
-    FVCCSimUIHelpers() = delete; // Static class only
+    FVCCSimUIHelpers() = delete;
 };
-
-// ============================================================================
-// TEMPLATE IMPLEMENTATION
-// ============================================================================
-
-template<typename T>
-TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericPropertyRow(
-    const FString& Label,
-    TSharedPtr<SNumericEntryBox<T>>& SpinBox,
-    TOptional<T>& Value,
-    T MinValue,
-    T MaxValue,
-    T DeltaValue,
-    TFunction<void(T)> OnValueChanged)
-{
-    return CreatePropertyRow(
-        Label,
-        SNew(SBorder)
-        .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
-        .BorderBackgroundColor(SectionBackgroundColor)
-        .Padding(4, 0)
-        [
-            SAssignNew(SpinBox, SNumericEntryBox<T>)
-            .Value_Lambda([&Value]() { return Value; })
-            .MinValue(MinValue)
-            .MaxValue(MaxValue)
-            .Delta(DeltaValue)
-            .AllowSpin(true)
-            .OnValueChanged_Lambda([&Value, OnValueChanged](T NewValue)
-            {
-                Value = NewValue;
-                if (OnValueChanged)
-                {
-                    OnValueChanged(NewValue);
-                }
-            })
-        ]
-    );
-}

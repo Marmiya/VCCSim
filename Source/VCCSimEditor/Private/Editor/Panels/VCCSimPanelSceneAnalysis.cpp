@@ -17,6 +17,7 @@
 
 #include "Editor/Panels/VCCSimPanelSceneAnalysis.h"
 #include "Editor/Panels/VCCSimPanelSelection.h"
+#include "Utils/VCCSimUIHelpers.h"
 #include "Simulation/SceneAnalysisManager.h"
 #include "Utils/ConfigParser.h"
 #include "Engine/World.h"
@@ -91,9 +92,12 @@ FReply FVCCSimPanelSceneAnalysis::OnToggleSafeZoneVisualizationClicked()
     bSafeZoneVisualized = !bSafeZoneVisualized;
     SceneAnalysisManager->InterfaceVisualizeSafeZone(bSafeZoneVisualized);
 
-    VisualizeSafeZoneButton->SetButtonStyle(bSafeZoneVisualized ?
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger") :
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
+    if (VisualizeSafeZoneButton.IsValid())
+    {
+        VisualizeSafeZoneButton->SetButtonStyle(bSafeZoneVisualized ?
+            &FVCCSimUIHelpers::GetDangerButtonStyle() :
+            &FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
 
     return FReply::Handled();
 }
@@ -108,9 +112,12 @@ FReply FVCCSimPanelSceneAnalysis::OnToggleCoverageVisualizationClicked()
     bCoverageVisualized = !bCoverageVisualized;
     SceneAnalysisManager->InterfaceVisualizeCoverage(bCoverageVisualized);
 
-    VisualizeCoverageButton->SetButtonStyle(bCoverageVisualized ?
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger") :
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
+    if (VisualizeCoverageButton.IsValid())
+    {
+        VisualizeCoverageButton->SetButtonStyle(bCoverageVisualized ?
+            &FVCCSimUIHelpers::GetDangerButtonStyle() :
+            &FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
 
     return FReply::Handled();
 }
@@ -125,9 +132,12 @@ FReply FVCCSimPanelSceneAnalysis::OnToggleComplexityVisualizationClicked()
     bComplexityVisualized = !bComplexityVisualized;
     SceneAnalysisManager->InterfaceVisualizeComplexity(bComplexityVisualized);
 
-    VisualizeComplexityButton->SetButtonStyle(bComplexityVisualized ?
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger") :
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
+    if (VisualizeComplexityButton.IsValid())
+    {
+        VisualizeComplexityButton->SetButtonStyle(bComplexityVisualized ?
+            &FVCCSimUIHelpers::GetDangerButtonStyle() :
+            &FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
 
     return FReply::Handled();
 }

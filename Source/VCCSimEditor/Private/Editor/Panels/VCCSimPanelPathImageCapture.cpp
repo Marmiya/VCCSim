@@ -1012,9 +1012,12 @@ FReply FVCCSimPanelPathImageCapture::OnTogglePathVisualizationClicked()
         HidePathVisualization();
     }
 
-    VisualizePathButton->SetButtonStyle(bPathVisualized ? 
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Danger") : 
-        &FAppStyle::Get().GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
+    if (VisualizePathButton.IsValid())
+    {
+        VisualizePathButton->SetButtonStyle(bPathVisualized ?
+            &FVCCSimUIHelpers::GetDangerButtonStyle() :
+            &FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
     
     return FReply::Handled();
 }
@@ -1439,8 +1442,7 @@ void FVCCSimPanelPathImageCapture::FinishCaptureSession(bool bSuccess)
 
     if (AutoCaptureButton.IsValid())
     {
-        AutoCaptureButton->SetButtonStyle(&FAppStyle::Get().
-            GetWidgetStyle<FButtonStyle>("FlatButton.Primary"));
+        AutoCaptureButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
     }
 
     FOnCaptureSessionComplete Delegate = MoveTemp(SessionCompleteDelegate);
