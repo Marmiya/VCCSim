@@ -78,7 +78,192 @@ void UCameraBaseComponent::SetCaptureComponent() const
 
 bool UCameraBaseComponent::CheckComponentAndRenderTarget() const
 {
-	return CaptureComponent && RenderTarget;
+	const FIntPoint RTSize = GetRenderTargetSize();
+	return CaptureComponent && RenderTarget
+		&& RenderTarget->SizeX == RTSize.X
+		&& RenderTarget->SizeY == RTSize.Y;
+}
+
+void UCameraBaseComponent::SetResolution(int32 NewWidth, int32 NewHeight)
+{
+	NewWidth = FMath::Max(NewWidth, 1);
+	NewHeight = FMath::Max(NewHeight, 1);
+	Width = NewWidth;
+	Height = NewHeight;
+	ComputeIntrinsics();
+	if (RenderTarget)
+	{
+		const FIntPoint RTSize = GetRenderTargetSize();
+		if (RenderTarget->SizeX != RTSize.X || RenderTarget->SizeY != RTSize.Y)
+		{
+			InitializeRenderTargets();
+			SetCaptureComponent();
+		}
+	}
+}
+
+void UCameraBaseComponent::SetEnableSSAA(bool bEnable)
+{
+	bEnableSSAA = bEnable;
+	if (RenderTarget)
+	{
+		const FIntPoint RTSize = GetRenderTargetSize();
+		if (RenderTarget->SizeX != RTSize.X || RenderTarget->SizeY != RTSize.Y)
+		{
+			InitializeRenderTargets();
+			SetCaptureComponent();
+		}
+	}
+}
+
+void UCameraBaseComponent::CopyOrDownsampleColorSRGB(
+	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FColor>& OutData)
+{
+	OutData.SetNumUninitialized(OutW * OutH);
+	if (SSAA <= 1)
+	{
+		const uint8* Src = static_cast<const uint8*>(Mapped);
+		uint8* Dst = reinterpret_cast<uint8*>(OutData.GetData());
+		const int32 SrcRowBytes = RowPitchInPixels * sizeof(FColor);
+		const int32 DstRowBytes = OutW * sizeof(FColor);
+		for (int32 Row = 0; Row < OutH; ++Row)
+		{
+			FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
+		}
+		return;
+	}
+
+	const FColor* SrcPixels = static_cast<const FColor*>(Mapped);
+	FColor* DstPixels = OutData.GetData();
+	for (int32 y = 0; y < OutH; ++y)
+	{
+		const FColor* Row0 = SrcPixels + (y * 2) * RowPitchInPixels;
+		const FColor* Row1 = SrcPixels + (y * 2 + 1) * RowPitchInPixels;
+		FColor* DstRow = DstPixels + y * OutW;
+		for (int32 x = 0; x < OutW; ++x)
+		{
+			const int32 sx = x * 2;
+			// Average in linear light space (via UE's sRGB LUT) so high-contrast edges do not darken.
+			const FLinearColor L00(Row0[sx]);
+			const FLinearColor L10(Row0[sx + 1]);
+			const FLinearColor L01(Row1[sx]);
+			const FLinearColor L11(Row1[sx + 1]);
+			const FLinearColor Avg = (L00 + L10 + L01 + L11) * 0.25f;
+			DstRow[x] = Avg.ToFColor(/*bSRGB=*/true);
+		}
+	}
+}
+
+void UCameraBaseComponent::CopyOrDownsampleFloat16Linear(
+	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData)
+{
+	OutData.SetNumUninitialized(OutW * OutH);
+	if (SSAA <= 1)
+	{
+		const uint8* Src = static_cast<const uint8*>(Mapped);
+		uint8* Dst = reinterpret_cast<uint8*>(OutData.GetData());
+		const int32 SrcRowBytes = RowPitchInPixels * sizeof(FFloat16Color);
+		const int32 DstRowBytes = OutW * sizeof(FFloat16Color);
+		for (int32 Row = 0; Row < OutH; ++Row)
+		{
+			FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
+		}
+		return;
+	}
+
+	const FFloat16Color* SrcPixels = static_cast<const FFloat16Color*>(Mapped);
+	FFloat16Color* DstPixels = OutData.GetData();
+	for (int32 y = 0; y < OutH; ++y)
+	{
+		const FFloat16Color* Row0 = SrcPixels + (y * 2) * RowPitchInPixels;
+		const FFloat16Color* Row1 = SrcPixels + (y * 2 + 1) * RowPitchInPixels;
+		FFloat16Color* DstRow = DstPixels + y * OutW;
+		for (int32 x = 0; x < OutW; ++x)
+		{
+			const int32 sx = x * 2;
+			const FFloat16Color& C00 = Row0[sx];
+			const FFloat16Color& C10 = Row0[sx + 1];
+			const FFloat16Color& C01 = Row1[sx];
+			const FFloat16Color& C11 = Row1[sx + 1];
+
+			FFloat16Color Out;
+			Out.R = FFloat16(0.25f * (C00.R.GetFloat() + C10.R.GetFloat() + C01.R.GetFloat() + C11.R.GetFloat()));
+			Out.G = FFloat16(0.25f * (C00.G.GetFloat() + C10.G.GetFloat() + C01.G.GetFloat() + C11.G.GetFloat()));
+			Out.B = FFloat16(0.25f * (C00.B.GetFloat() + C10.B.GetFloat() + C01.B.GetFloat() + C11.B.GetFloat()));
+			Out.A = FFloat16(0.25f * (C00.A.GetFloat() + C10.A.GetFloat() + C01.A.GetFloat() + C11.A.GetFloat()));
+			DstRow[x] = Out;
+		}
+	}
+}
+
+void UCameraBaseComponent::CopyOrDownsampleNormalFloat16(
+	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData)
+{
+	OutData.SetNumUninitialized(OutW * OutH);
+	if (SSAA <= 1)
+	{
+		const uint8* Src = static_cast<const uint8*>(Mapped);
+		uint8* Dst = reinterpret_cast<uint8*>(OutData.GetData());
+		const int32 SrcRowBytes = RowPitchInPixels * sizeof(FFloat16Color);
+		const int32 DstRowBytes = OutW * sizeof(FFloat16Color);
+		for (int32 Row = 0; Row < OutH; ++Row)
+		{
+			FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
+		}
+		return;
+	}
+
+	const FFloat16Color* SrcPixels = static_cast<const FFloat16Color*>(Mapped);
+	FFloat16Color* DstPixels = OutData.GetData();
+	for (int32 y = 0; y < OutH; ++y)
+	{
+		const FFloat16Color* Row0 = SrcPixels + (y * 2) * RowPitchInPixels;
+		const FFloat16Color* Row1 = SrcPixels + (y * 2 + 1) * RowPitchInPixels;
+		FFloat16Color* DstRow = DstPixels + y * OutW;
+		for (int32 x = 0; x < OutW; ++x)
+		{
+			const int32 sx = x * 2;
+			const FFloat16Color* Samples[4] = { &Row0[sx], &Row0[sx + 1], &Row1[sx], &Row1[sx + 1] };
+
+			FVector3f Sum(0.f, 0.f, 0.f);
+			FVector3f FirstValid(0.f, 0.f, 0.f);
+			float AlphaSum = 0.f;
+			int32 ValidCount = 0;
+			for (int32 k = 0; k < 4; ++k)
+			{
+				const FVector3f N(Samples[k]->R.GetFloat(), Samples[k]->G.GetFloat(), Samples[k]->B.GetFloat());
+				AlphaSum += Samples[k]->A.GetFloat();
+				// Sky / empty background is (0,0,0); valid world normals have ||n|| ~= 1.
+				if (N.SizeSquared() > 0.25f)
+				{
+					if (ValidCount == 0) FirstValid = N;
+					Sum += N;
+					++ValidCount;
+				}
+			}
+
+			FFloat16Color Out;
+			if (ValidCount >= 2)
+			{
+				FVector3f Norm = Sum.GetSafeNormal();
+				if (Norm.IsNearlyZero())
+				{
+					Norm = FirstValid.GetSafeNormal();
+				}
+				Out.R = FFloat16(Norm.X);
+				Out.G = FFloat16(Norm.Y);
+				Out.B = FFloat16(Norm.Z);
+			}
+			else
+			{
+				Out.R = FFloat16(0.f);
+				Out.G = FFloat16(0.f);
+				Out.B = FFloat16(0.f);
+			}
+			Out.A = FFloat16(AlphaSum * 0.25f);
+			DstRow[x] = Out;
+		}
+	}
 }
 
 void UCameraBaseComponent::WarmupCapture()

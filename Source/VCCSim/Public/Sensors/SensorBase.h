@@ -35,7 +35,8 @@ enum class ESensorType : uint8
 	BaseColorCamera = 8,
 	MaterialPropertiesCamera = 9,
 	RGBLinearCamera = 10,
-	BaseColorLinearCamera = 11
+	BaseColorLinearCamera = 11,
+	ShadingCamera = 12
 };
 
 namespace SensorDefaults
@@ -160,6 +161,38 @@ public:
 	virtual UTextureRenderTarget2D* GetRenderTarget() const PURE_VIRTUAL(UCameraBaseComponent::GetRenderTarget, return nullptr;);
 	virtual FIntPoint GetResolution() const { return FIntPoint(Width, Height); }
 
+	/** True for channels where 2x2 supersampling + box downsampling is valid (BaseColor, BaseColorLinear,
+	 *  RGBLinear, MaterialProperties, Normal). False for Depth / Segmentation where edge blending is invalid. */
+	virtual bool SupportsSSAA() const { return false; }
+
+	/** Effective supersampling scale: 2 when SupportsSSAA() && bEnableSSAA, otherwise 1. */
+	int32 GetSSAAFactor() const { return (SupportsSSAA() && bEnableSSAA) ? 2 : 1; }
+
+	/** Internal RenderTarget pixel dimensions (Width*SSAA x Height*SSAA). */
+	FIntPoint GetRenderTargetSize() const
+	{
+		const int32 S = GetSSAAFactor();
+		return FIntPoint(Width * S, Height * S);
+	}
+
+	/** Update Width/Height, recompute intrinsics, and re-initialize RenderTarget if already allocated. */
+	void SetResolution(int32 NewWidth, int32 NewHeight);
+
+	/** Toggle 2x2 SSAA on this camera and re-initialize RenderTarget if already allocated. */
+	void SetEnableSSAA(bool bEnable);
+
+	/** Copy (SSAA==1) or 2x2 linear-space box-downsample (SSAA==2) an sRGB FColor readback buffer. */
+	static void CopyOrDownsampleColorSRGB(
+		const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FColor>& OutData);
+
+	/** Copy (SSAA==1) or 2x2 linear box-downsample (SSAA==2) a linear RGBA16F readback buffer. */
+	static void CopyOrDownsampleFloat16Linear(
+		const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData);
+
+	/** Copy (SSAA==1) or 2x2 sky-aware re-normalizing downsample (SSAA==2) a world-normal [-1,1] RGBA16F buffer. */
+	static void CopyOrDownsampleNormalFloat16(
+		const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData);
+
 protected:
 	bool CheckComponentAndRenderTarget() const;
 
@@ -175,6 +208,11 @@ public:
 	int32 Width = CameraDefaults::Width;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera|Config")
 	int32 Height = CameraDefaults::Height;
+
+	/** Enable 2x2 supersampling (SSAA) for supported G-Buffer / SceneCapture cameras (renders at 2W x 2H
+	 *  and box-downsamples to Width x Height). Ignored on Depth / Segmentation cameras. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera|Config")
+	bool bEnableSSAA = true;
 
 protected:
 	UPROPERTY()

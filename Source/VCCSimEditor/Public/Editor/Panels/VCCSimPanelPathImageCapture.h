@@ -22,6 +22,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboBox.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Engine/TimerHandle.h"
@@ -178,6 +179,8 @@ private:
      *  checkbox, reused across lighting windows via the capture reuse manifest. */
     bool StartGTMaterialExport(const FString& BaseDir);
 
+    FReply OnExportTexturedMeshClicked();
+
     // UI Widgets
     TSharedPtr<SNumericEntryBox<float>> OrbitMarginSpinBox;
     TSharedPtr<SNumericEntryBox<float>> OrbitStartHeightSpinBox;
@@ -188,6 +191,9 @@ private:
     TSharedPtr<SNumericEntryBox<float>> OrbitNadirAltSpinBox;
     TSharedPtr<SNumericEntryBox<float>> OrbitNadirTiltSpinBox;
     TSharedPtr<SNumericEntryBox<int32>> OrbitObliqueRingsSpinBox;
+    TSharedPtr<SNumericEntryBox<float>> OrbitSurveyBufferSpinBox;
+    TSharedPtr<SComboBox<TSharedPtr<FString>>> SurveyScopeComboBox;
+    TArray<TSharedPtr<FString>> SurveyScopeOptions;
     TSharedPtr<SNumericEntryBox<float>> CaptureTickIntervalSpinBox;
     TSharedPtr<SNumericEntryBox<int32>> PoseWarmupFramesSpinBox;
     TSharedPtr<SButton> VisualizePathButton;
@@ -224,6 +230,9 @@ private:
     float OrbitSurveyOverlap = 0.70f;
     float OrbitNadirAlt = 500.0f;
     float OrbitNadirTiltAngle = 45.0f;
+    bool bOrbitIncludeSurvey = true;
+    int32 OrbitSurveyScope = 0;           // 0=AllTargets, 1=SkipGround, 2=BuildingsOnly
+    float OrbitSurveyBuffer = 500.0f;     // cm (shown in UI as meters)
     bool bOrbitIncludeOblique = false;
     int32 OrbitObliqueRings = 2;
     bool bOrbitSideOrbit = false;
@@ -238,6 +247,7 @@ private:
     TOptional<float> OrbitNadirAltValue;
     TOptional<float> OrbitNadirTiltValue;
     TOptional<int32> OrbitObliqueRingsValue;
+    TOptional<float> OrbitSurveyBufferMValue;
     TOptional<float> CaptureTickIntervalValue;
     TOptional<int32> PoseWarmupFramesValue;
     

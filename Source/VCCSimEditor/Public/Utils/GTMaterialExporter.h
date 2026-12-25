@@ -46,6 +46,7 @@ public:
         const FString& SceneName,
         int32 TextureResolution,
         const FString& Signature,
+        bool bBakeTextures,
         FSimpleDelegate OnComplete
     );
 
@@ -63,6 +64,7 @@ public:
         const FString& SceneName,
         int32 TextureResolution,
         const FString& Signature,
+        bool bBakeTextures,
         FSimpleDelegate OnComplete
     );
 

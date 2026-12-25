@@ -658,6 +658,30 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraSelectPanel()
         +SHorizontalBox::Slot()
         .AutoWidth()
         .VAlign(VAlign_Center)
+        .Padding(FMargin(0, 0, 4, 0))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("SSAA 2x:")))
+            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            .ColorAndOpacity(FColor(233, 233, 233))
+        ]
+        +SHorizontalBox::Slot()
+        .AutoWidth()
+        .VAlign(VAlign_Center)
+        .Padding(FMargin(0, 0, 12, 0))
+        [
+            SNew(SCheckBox)
+            .ToolTipText(FText::FromString(TEXT(
+                "Render BaseColor / BaseColorLinear / RGBLinear / MatProps / Normal / Shading at 2x2 resolution "
+                "and box-downsample to target size (true 4-spp anti-aliasing for G-Buffer / SceneCapture channels). "
+                "Depth and Segmentation stay 1-spp.")))
+            .IsChecked_Lambda([this]() { return bUseCameraSSAA ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+            .OnCheckStateChanged(this, &FVCCSimPanelSelection::OnCameraSSAACheckboxChanged)
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+        ]
+        +SHorizontalBox::Slot()
+        .AutoWidth()
+        .VAlign(VAlign_Center)
         [
             SNew(SButton)
             .Text_Lambda([this]()
@@ -683,6 +707,89 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraSelectPanel()
                 "..._System12_1). The selection, path generation and GT export all resolve actors by "
                 "label, so duplicates silently drop all but one. Modifies the scene — save afterwards.")))
             .OnClicked_Lambda([this]() { return OnFixDuplicateLabelsClicked(); })
+        ]
+    ]
+
+    +SVerticalBox::Slot()
+    .AutoHeight()
+    .Padding(FMargin(0, 0, 0, 4))
+    [
+        SNew(SHorizontalBox)
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(16, 0, 6, 0))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("Resolution:")))
+            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            .ColorAndOpacity(FColor(233, 233, 233))
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        [
+            SNew(SNumericEntryBox<int32>)
+            .AllowSpin(false)
+            .MinDesiredValueWidth(48.f)
+            .MinValue(64).MaxValue(8192)
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .Value_Lambda([this]() { return TOptional<int32>(TargetCameraWidth); })
+            .OnValueChanged_Lambda([this](int32 V) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); })
+            .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraWidth = FMath::Clamp(V, 64, 8192); })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(4, 0))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("×")))
+            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            .ColorAndOpacity(FColor(180, 180, 180))
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
+        [
+            SNew(SNumericEntryBox<int32>)
+            .AllowSpin(false)
+            .MinDesiredValueWidth(48.f)
+            .MinValue(64).MaxValue(8192)
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .Value_Lambda([this]() { return TOptional<int32>(TargetCameraHeight); })
+            .OnValueChanged_Lambda([this](int32 V) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); })
+            .OnValueCommitted_Lambda([this](int32 V, ETextCommit::Type) { TargetCameraHeight = FMath::Clamp(V, 64, 8192); })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
+        [
+            SNew(SButton)
+            .ButtonStyle(FAppStyle::Get(), "FlatButton.Success")
+            .ContentPadding(FMargin(6, 2))
+            .Text(FText::FromString(TEXT("Apply")))
+            .ToolTipText(FText::FromString(TEXT(
+                "Apply this Width × Height to ALL camera components (RGB / RGBLinear / Depth / Seg / "
+                "Normal / BaseColor / BaseColorLinear / MatProps) on the selected FlashPawn and resize "
+                "their RenderTargets.")))
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .OnClicked_Lambda([this]() { return OnApplyCameraResolutionClicked(); })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 3, 0))
+        [
+            SNew(SButton)
+            .ContentPadding(FMargin(4, 2))
+            .Text(FText::FromString(TEXT("720p")))
+            .ToolTipText(FText::FromString(TEXT("One-click apply 1280×720 to all cameras on the selected FlashPawn")))
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .OnClicked_Lambda([this]() { ApplyCameraResolution(1280, 720); return FReply::Handled(); })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 3, 0))
+        [
+            SNew(SButton)
+            .ContentPadding(FMargin(4, 2))
+            .Text(FText::FromString(TEXT("1080p")))
+            .ToolTipText(FText::FromString(TEXT("One-click apply 1920×1080 to all cameras on the selected FlashPawn")))
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .OnClicked_Lambda([this]() { ApplyCameraResolution(1920, 1080); return FReply::Handled(); })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        [
+            SNew(SButton)
+            .ContentPadding(FMargin(4, 2))
+            .Text(FText::FromString(TEXT("2K")))
+            .ToolTipText(FText::FromString(TEXT("One-click apply 2560×1440 to all cameras on the selected FlashPawn")))
+            .IsEnabled_Lambda([this]() { return SelectedFlashPawn.IsValid(); })
+            .OnClicked_Lambda([this]() { ApplyCameraResolution(2560, 1440); return FReply::Handled(); })
         ]
     ];
 }
@@ -832,12 +939,23 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreateCameraStatusRow()
     +SHorizontalBox::Slot()
     .MaxWidth(100)
     .HAlign(HAlign_Center)
-    .Padding(FMargin(2, 0, 0, 0))
+    .Padding(FMargin(2, 0, 2, 0))
     [
         CreateCameraStatusBox("BaseColorLin",
             [this]() { return bHasBaseColorLinearCamera; },
             [this]() { return bUseBaseColorLinearCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
             [this](ECheckBoxState NewState) { OnBaseColorLinearCameraCheckboxChanged(NewState); })
+    ]
+
+    +SHorizontalBox::Slot()
+    .MaxWidth(100)
+    .HAlign(HAlign_Center)
+    .Padding(FMargin(2, 0, 0, 0))
+    [
+        CreateCameraStatusBox("Shading",
+            [this]() { return bHasShadingCamera; },
+            [this]() { return bUseShadingCamera ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; },
+            [this](ECheckBoxState NewState) { OnShadingCameraCheckboxChanged(NewState); })
     ];
 }
 

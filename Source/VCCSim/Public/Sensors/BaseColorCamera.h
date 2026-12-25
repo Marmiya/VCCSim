@@ -59,6 +59,7 @@ public:
 
     virtual UTextureRenderTarget2D* GetRenderTarget() const override { return RenderTarget; }
     virtual ESensorType GetSensorType() const override { return ESensorType::BaseColorCamera; }
+    virtual bool SupportsSSAA() const override { return true; }
 
     const TArray<FColor>& GetCombinedData() const { return BaseColorData; }
 
@@ -93,9 +94,10 @@ void UBaseColorCameraComponent::ProcessBaseColorTextureTemplate(CallbackType&& C
     auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
 
     UTextureRenderTarget2D* RT = RenderTarget;
+    const int32 SSAA = GetSSAAFactor();
 
     ENQUEUE_RENDER_COMMAND(ReadBaseColorSurfaceCommand)(
-        [RT, DataPtr = &BaseColorData, CaptureWidth = Width, CaptureHeight = Height,
+        [RT, DataPtr = &BaseColorData, CaptureWidth = Width, CaptureHeight = Height, SSAA,
          SharedCallback](FRHICommandListImmediate& RHICmdList)
         {
             if (!RT) return;
@@ -114,14 +116,8 @@ void UBaseColorCameraComponent::ProcessBaseColorTextureTemplate(CallbackType&& C
             void* MappedData = Readback.Lock(RowPitchInPixels);
             if (MappedData)
             {
-                const int32 SrcRowBytes = RowPitchInPixels * sizeof(FColor);
-                const int32 DstRowBytes = CaptureWidth * sizeof(FColor);
-                const uint8* Src = static_cast<const uint8*>(MappedData);
-                uint8* Dst = reinterpret_cast<uint8*>(DataPtr->GetData());
-                for (int32 Row = 0; Row < CaptureHeight; ++Row)
-                {
-                    FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
-                }
+                UCameraBaseComponent::CopyOrDownsampleColorSRGB(
+                    MappedData, RowPitchInPixels, CaptureWidth, CaptureHeight, SSAA, *DataPtr);
                 Readback.Unlock();
             }
 

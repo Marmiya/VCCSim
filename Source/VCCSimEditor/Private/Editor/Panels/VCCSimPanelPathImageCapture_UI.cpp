@@ -187,15 +187,39 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePathConfigSection()
         [
             SNew(SCheckBox)
             .ToolTipText(FText::FromString(TEXT(
+                "Generate the top-down / oblique zigzag survey pass. Off = skip the zigzag survey completely "
+                "(use with Side Orbit for pure building facade + oblique rings).")))
+            .IsChecked_Lambda([this]() { return bOrbitIncludeSurvey ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
+            {
+                bOrbitIncludeSurvey = (S == ECheckBoxState::Checked);
+                SaveToConfigManager();
+            })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 10, 0))
+        [
+            SNew(STextBlock).Text(FText::FromString(TEXT("Survey")))
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
+        [
+            SNew(SCheckBox)
+            .ToolTipText(FText::FromString(TEXT(
                 "5-lens oblique survey: a straight-down nadir pass PLUS four passes tilted by 'Tilt (deg)' "
                 "toward N/S/E/W (~5x the survey poses). Off = a single lens pitched by 'Tilt (deg)' (set "
                 "Tilt to 0 for straight down). Strip spacing always uses the tilted footprint to hold overlap.")))
+            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
             .IsChecked_Lambda([this]() { return bOrbitIncludeOblique ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bOrbitIncludeOblique = (S == ECheckBoxState::Checked); })
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
+            {
+                bOrbitIncludeOblique = (S == ECheckBoxState::Checked);
+                SaveToConfigManager();
+            })
         ]
-        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 12, 0))
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 10, 0))
         [
-            SNew(STextBlock).Text(FText::FromString(TEXT("Oblique")))
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("Oblique")))
+            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
         ]
         +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 4, 0))
         [
@@ -203,11 +227,105 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreatePathConfigSection()
             .ToolTipText(FText::FromString(TEXT(
                 "Also generate the per-building facade orbit rings. Off = region oblique/nadir survey only.")))
             .IsChecked_Lambda([this]() { return bOrbitSideOrbit ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-            .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bOrbitSideOrbit = (S == ECheckBoxState::Checked); })
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState S)
+            {
+                bOrbitSideOrbit = (S == ECheckBoxState::Checked);
+                SaveToConfigManager();
+            })
         ]
         +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
         [
             SNew(STextBlock).Text(FText::FromString(TEXT("Side Orbit")))
+        ]
+    ]
+
+    +SVerticalBox::Slot()
+    .AutoHeight()
+    .Padding(FMargin(0, 0, 0, 4))
+    [
+        SNew(SHorizontalBox)
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("Survey Scope")))
+            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            .ColorAndOpacity(FColor(233, 233, 233))
+            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
+        ]
+        +SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0, 0, 8, 0))
+        [
+            SAssignNew(SurveyScopeComboBox, SComboBox<TSharedPtr<FString>>)
+            .OptionsSource(&SurveyScopeOptions)
+            .InitiallySelectedItem(SurveyScopeOptions.IsValidIndex(OrbitSurveyScope) ? SurveyScopeOptions[OrbitSurveyScope] : nullptr)
+            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey; })
+            .ToolTipText(FText::FromString(TEXT(
+                "Controls how the zigzag survey treats ground actors in open scenes:\n"
+                "- All Targets: sweep every enabled target actor (including ground).\n"
+                "- Skip Ground: skip open ground (auto-detected + manual Ground Actors); keep poses viewing non-ground targets + Buffer.\n"
+                "- Buildings Only: only keep poses viewing detected buildings + Buffer (also skips scattered lawn props).")))
+            .OnGenerateWidget_Lambda([](TSharedPtr<FString> Item)
+            {
+                return SNew(STextBlock)
+                    .Text(FText::FromString(Item.IsValid() ? *Item : FString()))
+                    .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"));
+            })
+            .OnSelectionChanged_Lambda([this](TSharedPtr<FString> Selected, ESelectInfo::Type)
+            {
+                const int32 Idx = SurveyScopeOptions.IndexOfByKey(Selected);
+                if (Idx != INDEX_NONE && OrbitSurveyScope != Idx)
+                {
+                    OrbitSurveyScope = Idx;
+                    SaveToConfigManager();
+                }
+            })
+            [
+                SNew(STextBlock)
+                .Text_Lambda([this]()
+                {
+                    return SurveyScopeOptions.IsValidIndex(OrbitSurveyScope)
+                        ? FText::FromString(*SurveyScopeOptions[OrbitSurveyScope])
+                        : FText::FromString(TEXT("All Targets"));
+                })
+                .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            ]
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0, 0, 6, 0))
+        [
+            SNew(STextBlock)
+            .Text(FText::FromString(TEXT("Buffer (m)")))
+            .Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+            .ColorAndOpacity(FColor(233, 233, 233))
+            .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; })
+        ]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        [
+            SNew(SBorder)
+            .BorderImage(FAppStyle::GetBrush("DetailsView.CategoryMiddle"))
+            .BorderBackgroundColor(FColor(5, 5, 5, 255))
+            .Padding(4, 0)
+            [
+                SAssignNew(OrbitSurveyBufferSpinBox, SNumericEntryBox<float>)
+                .MinDesiredValueWidth(48.f)
+                .IsEnabled_Lambda([this]() { return bOrbitIncludeSurvey && OrbitSurveyScope != 0; })
+                .ToolTipText(FText::FromString(TEXT(
+                    "Extra horizontal ground skirt (meters) retained around non-ground targets / buildings when "
+                    "Survey Scope is Skip Ground or Buildings Only. 0 = only poses directly viewing targets.")))
+                .Value_Lambda([this]() { return OrbitSurveyBufferMValue; })
+                .MinValue(0.f).MaxValue(500.f).Delta(1.f).AllowSpin(true)
+                .OnValueChanged_Lambda([this](float ValMeters)
+                {
+                    const float ClampedM = FMath::Max(0.f, ValMeters);
+                    OrbitSurveyBufferMValue = ClampedM;
+                    OrbitSurveyBuffer = ClampedM * 100.f;
+                })
+                .OnValueCommitted_Lambda([this](float ValMeters, ETextCommit::Type)
+                {
+                    const float ClampedM = FMath::Max(0.f, ValMeters);
+                    OrbitSurveyBufferMValue = ClampedM;
+                    OrbitSurveyBuffer = ClampedM * 100.f;
+                    SaveToConfigManager();
+                })
+            ]
         ]
     ]
 
@@ -490,12 +608,7 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateCaptureButtons()
             auto SelectionManagerPin = SelectionManager.Pin();
             if (!SelectionManagerPin.IsValid() || !SelectionManagerPin->GetSelectedFlashPawn().IsValid()) return false;
             
-            return (SelectionManagerPin->IsUsingRGBCamera() && SelectionManagerPin->HasRGBCamera()) ||
-                   (SelectionManagerPin->IsUsingDepthCamera() && SelectionManagerPin->HasDepthCamera()) ||
-                   (SelectionManagerPin->IsUsingNormalCamera() && SelectionManagerPin->HasNormalCamera()) ||
-                   (SelectionManagerPin->IsUsingSegmentationCamera() && SelectionManagerPin->HasSegmentationCamera()) ||
-                   (SelectionManagerPin->IsUsingBaseColorCamera() && SelectionManagerPin->HasBaseColorCamera()) ||
-                   (SelectionManagerPin->IsUsingMaterialPropertiesCamera() && SelectionManagerPin->HasMaterialPropertiesCamera());
+            return SelectionManagerPin->HasAnyActiveCamera();
         })
     ]
     
@@ -997,5 +1110,23 @@ TSharedRef<SWidget> FVCCSimPanelPathImageCapture::CreateDatasetCaptureSection()
                 .IsEnabled_Lambda([this]() { return HasResumableCapture(); })
                 .OnClicked_Lambda([this]() { return OnResumeCaptureClicked(); })
             ]
+        ]
+
+        +SVerticalBox::Slot().AutoHeight().Padding(FMargin(0, 2))
+        [
+            SNew(SButton)
+            .ButtonStyle(FAppStyle::Get(), "FlatButton.Primary")
+            .ContentPadding(FMargin(5, 2))
+            .HAlign(HAlign_Center)
+            .Text(FText::FromString(TEXT("Export Textured Mesh")))
+            .ToolTipText(FText::FromString(
+                TEXT("Export the enabled target actors as one glTF scene with baked material textures "
+                     "(base color / metallic-roughness / normal / emissive) into "
+                     "<Output>/<Scene>/textured_mesh/scene.gltf. Each actor is a node carrying its "
+                     "world transform; repeated meshes and materials are stored once and shared. "
+                     "Independent of Dataset Capture and of the geometry-only gt_materials export. "
+                     "The editor is blocked until the export finishes.")))
+            .IsEnabled_Lambda([this]() { return !bDatasetCaptureInProgress && !OutputDirectory.IsEmpty(); })
+            .OnClicked_Lambda([this]() { return OnExportTexturedMeshClicked(); })
         ];
 }

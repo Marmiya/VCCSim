@@ -80,6 +80,9 @@ public:
         float SurveyHOverlap      = 0.7f;
         float NadirAltitude       = 500.f;
         float NadirTiltAngle      = 45.f;
+        bool  bIncludeSurvey      = true;
+        int32 SurveyScope         = 0;       // 0=AllTargets, 1=SkipGround, 2=BuildingsOnly
+        float SurveyGroundBuffer  = 500.f;   // cm
         bool  bIncludeOblique     = false;
         int32 NumObliqueRings     = 2;
         bool  bSideOrbit          = false;

@@ -26,6 +26,7 @@
 #include "Sensors/BaseColorCamera.h"
 #include "Sensors/BaseColorLinearCamera.h"
 #include "Sensors/MaterialPropertiesCamera.h"
+#include "Sensors/ShadingCamera.h"
 #include "Utils/ImageProcesser.h"
 #include "LevelEditorViewport.h"
 #include "Editor.h"
@@ -102,6 +103,10 @@ void FImageCaptureService::CaptureImageFromCurrentPose(
         if (SelectionManagerPin->IsUsingRGBLinearCamera() && SelectionManagerPin->HasRGBLinearCamera())
         {
             SaveRGBLinear(SelectedFlashPawn, PoseIndex, InSaveDirectory, bAnyCaptured);
+        }
+        if (SelectionManagerPin->IsUsingShadingCamera() && SelectionManagerPin->HasShadingCamera())
+        {
+            SaveShading(SelectedFlashPawn, PoseIndex, InSaveDirectory, bAnyCaptured);
         }
         if (SelectionManagerPin->IsUsingDepthCamera() && SelectionManagerPin->HasDepthCamera())
         {
@@ -471,6 +476,46 @@ void FImageCaptureService::SaveMaterialProperties(AFlashPawn* SelectedFlashPawn,
     }
 }
 
+void FImageCaptureService::SaveShading(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
+{
+    TArray<UShadingCameraComponent*> ShadingCameras;
+    SelectedFlashPawn->GetComponents<UShadingCameraComponent>(ShadingCameras);
+    *JobNum += ShadingCameras.Num();
+
+    for (int32 i = 0; i < ShadingCameras.Num(); ++i)
+    {
+        UShadingCameraComponent* Camera = ShadingCameras[i];
+        if (Camera)
+        {
+            int32 CameraIndex = Camera->GetSensorIndex();
+            if (CameraIndex < 0) CameraIndex = i;
+
+            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("Shading")) / FString::Printf(TEXT("Shading_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
+            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
+
+            Camera->AsyncGetShadingImageData(
+                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FColor>& ImageData)
+                {
+                    TArray<FColor> DataCopy = ImageData;
+                    for (FColor& Pixel : DataCopy) Pixel.A = 255;
+                    *JobNum -= 1;
+                    (*SaveJobNum)++;
+                    Async(EAsyncExecution::ThreadPool,
+                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
+                        {
+                            FAsyncImageSaveTask(DataCopy, Size, Filename).DoWork();
+                            (*SaveJobNum)--;
+                        });
+                });
+            bAnyCaptured = true;
+        }
+        else
+        {
+            *JobNum -= 1;
+        }
+    }
+}
+
 // ============================================================================
 // DIRECT EDITOR-VIEWPORT RGB CAPTURE
 // ============================================================================
@@ -493,9 +538,12 @@ void FImageCaptureService::BeginViewportCaptureSession(AFlashPawn* Pawn)
     bViewportSizeFixed = false;
 
     TSharedPtr<FVCCSimPanelSelection> SelectionManagerPin = SelectionManager.Pin();
-    if (!SelectionManagerPin.IsValid() || SelectionManagerPin->ShouldUseRGBCameraClass() || !Pawn)
+    if (!SelectionManagerPin.IsValid()
+        || !SelectionManagerPin->IsUsingRGBCamera()
+        || SelectionManagerPin->ShouldUseRGBCameraClass()
+        || !Pawn)
     {
-        return;  // RGBCamera path (or no pawn): the viewport is not used for RGB.
+        return;  // RGB disabled, RGBCamera-class path, or no pawn: the viewport is not used for RGB.
     }
 
     TArray<URGBCameraComponent*> RGBCameras;
@@ -620,6 +668,8 @@ TArray<bool> FImageCaptureService::ComputeCompletedPoses(
             CollectChannelBases<URGBCameraComponent>(Pawn, TEXT("RGB"), TEXT("png"), Expected);
         if (SM->IsUsingRGBLinearCamera() && SM->HasRGBLinearCamera())
             CollectChannelBases<URGBLinearCameraComponent>(Pawn, TEXT("RGBLinear"), TEXT("exr"), Expected);
+        if (SM->IsUsingShadingCamera() && SM->HasShadingCamera())
+            CollectChannelBases<UShadingCameraComponent>(Pawn, TEXT("Shading"), TEXT("png"), Expected);
         if (SM->IsUsingDepthCamera() && SM->HasDepthCamera())
             CollectChannelBases<UDepthCameraComponent>(Pawn, TEXT("Depth"), TEXT("exr"), Expected);
         if (SM->IsUsingSegmentationCamera() && SM->HasSegmentationCamera())

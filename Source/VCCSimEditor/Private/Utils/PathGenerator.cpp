@@ -930,6 +930,8 @@ namespace
         TArray<float> TopZ;      // top target surface height per cell (valid where Occupied) — the DSM
         TArray<uint8> RawOccupied; // pre-dilation occupancy (genuine target hits only) — drives the void cull
         TArray<float> TopAnyZ;   // topmost surface of ANY geometry per column (not just targets) — drives clearance
+        bool bHasFocusMask = false;
+        TArray<uint8> FocusOccupied; // focus targets (non-ground or buildings), dilated by SurveyGroundBuffer in XY
 
         // Conservative surface height for a camera placed at (X,Y): the MAX DSM height over the cell
         // AND its 8 neighbours. Taking the neighbourhood max (not just the one cell) keeps a waypoint
@@ -1008,13 +1010,105 @@ namespace
             }
             return Total > 0 ? (float)Occ / (float)Total : 0.f;
         }
+
+        // True if any sample inside the oriented rectangle centred at (Cx,Cy) overlaps FocusOccupied.
+        // Adaptive sampling resolution (>= 1 sample per cell, clamped to [5, 17]) prevents thin
+        // structures or narrow buildings from falling between sample points at high altitude.
+        bool HasFocusOverlap(float Cx, float Cy, float Yaw, float HalfAlong, float HalfAcross) const
+        {
+            if (!bHasFocusMask) return true;
+            if (NumX <= 0 || NumY <= 0) return false;
+            const float C = FMath::Cos(Yaw), S = FMath::Sin(Yaw);
+            const int32 Na = FMath::Clamp(FMath::CeilToInt((2.f * HalfAlong) / CellSize), 5, 17);
+            const int32 Nb = FMath::Clamp(FMath::CeilToInt((2.f * HalfAcross) / CellSize), 5, 17);
+            for (int32 a = 0; a < Na; ++a)
+            {
+                const float U = ((a + 0.5f) / Na * 2.f - 1.f) * HalfAlong;
+                for (int32 b = 0; b < Nb; ++b)
+                {
+                    const float V = ((b + 0.5f) / Nb * 2.f - 1.f) * HalfAcross;
+                    const float X = Cx + U * C - V * S;
+                    const float Y = Cy + U * S + V * C;
+                    const int32 cx = FMath::FloorToInt((X - Origin.X) / CellSize);
+                    const int32 cy = FMath::FloorToInt((Y - Origin.Y) / CellSize);
+                    if (cx >= 0 && cx < NumX && cy >= 0 && cy < NumY && FocusOccupied[cy * NumX + cx] != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     };
 
+    // Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, O(N)).
+    // F holds squared distances (or >= 1e18f for unoccupied); D receives the lower envelope.
+    void ComputeEDT1D(const float* F, float* D, int32 N, TArray<int32>& V, TArray<float>& Z)
+    {
+        constexpr float InfVal = 1e18f;
+        int32 k = -1;
+        for (int32 q = 0; q < N; ++q)
+        {
+            if (F[q] >= InfVal) continue;
+            if (k < 0)
+            {
+                k = 0;
+                V[0] = q;
+                Z[0] = -FLT_MAX;
+                Z[1] = FLT_MAX;
+                continue;
+            }
+            while (true)
+            {
+                const int32 r = V[k];
+                const float S = ((F[q] + float(q * q)) - (F[r] + float(r * r))) / float(2 * (q - r));
+                if (S <= Z[k])
+                {
+                    if (--k < 0)
+                    {
+                        k = 0;
+                        V[0] = q;
+                        Z[0] = -FLT_MAX;
+                        Z[1] = FLT_MAX;
+                        break;
+                    }
+                }
+                else
+                {
+                    ++k;
+                    V[k] = q;
+                    Z[k] = S;
+                    Z[k + 1] = FLT_MAX;
+                    break;
+                }
+            }
+        }
+        if (k < 0)
+        {
+            for (int32 q = 0; q < N; ++q) D[q] = 1e20f;
+            return;
+        }
+        int32 j = 0;
+        for (int32 q = 0; q < N; ++q)
+        {
+            while (Z[j + 1] < float(q)) ++j;
+            const float Diff = float(q - V[j]);
+            D[q] = Diff * Diff + F[V[j]];
+        }
+    }
+
     // One downward ray per cell, penetrating non-targets, records the topmost TARGET surface beneath
-    // the column (the DSM) and marks the cell occupied. Grid is clamped to <=256 cells/axis so it is
-    // at least as fine as the survey step (a coarse map was dropping poses below geometry), while
-    // still bounding the raycast count.
-    FRegionGrid BuildRegionHeightMap(UWorld* World, const FBox& RegionBox, const TSet<AActor*>& Targets)
+    // the column (the DSM) and marks the cell occupied. When bUseFocusMask is set, also records hits
+    // on FocusTargets (non-ground or buildings) and dilates that mask by FocusBufferCm in XY using an
+    // exact 2D Euclidean distance transform. Grid is clamped to <=256 cells/axis so it is at least as
+    // fine as the survey step while still bounding the raycast count.
+    FRegionGrid BuildRegionHeightMap(
+        UWorld* World,
+        const FBox& RegionBox,
+        const TSet<AActor*>& Targets,
+        const TSet<AActor*>& FocusTargets,
+        bool bUseFocusMask,
+        float FocusBufferCm)
     {
         FRegionGrid Grid;
         const float ExtentX = FMath::Max(RegionBox.Max.X - RegionBox.Min.X, 1.f);
@@ -1027,6 +1121,11 @@ namespace
         Grid.Occupied.SetNumZeroed(Grid.NumX * Grid.NumY);
         Grid.TopZ.SetNumZeroed(Grid.NumX * Grid.NumY);
         Grid.TopAnyZ.Init(-FLT_MAX, Grid.NumX * Grid.NumY);
+        Grid.bHasFocusMask = bUseFocusMask;
+        if (bUseFocusMask)
+        {
+            Grid.FocusOccupied.SetNumZeroed(Grid.NumX * Grid.NumY);
+        }
 
         const float ZTop = RegionBox.Max.Z + 1000.f;
         const float ZBot = RegionBox.Min.Z - 1000.f;
@@ -1046,6 +1145,7 @@ namespace
             QP.bTraceComplex = true;
             int32 MaxPen = 8;
             bool bOcc = false;
+            bool bFocus = false;
             float HitZ = 0.f;
             float TopAny = -FLT_MAX;
             while (MaxPen-- > 0)
@@ -1058,13 +1158,73 @@ namespace
                 if (!HA) break;
                 // First hit down the column is the topmost surface of any kind — the clearance ceiling.
                 if (TopAny == -FLT_MAX) TopAny = Hit.ImpactPoint.Z;
-                if (Targets.Contains(HA)) { bOcc = true; HitZ = Hit.ImpactPoint.Z; break; }
+                if (Targets.Contains(HA))
+                {
+                    if (!bOcc)
+                    {
+                        bOcc = true;
+                        HitZ = Hit.ImpactPoint.Z;
+                    }
+                    if (!bUseFocusMask || FocusTargets.Contains(HA))
+                    {
+                        if (bUseFocusMask) bFocus = true;
+                        break;
+                    }
+                }
                 QP.AddIgnoredActor(HA);
             }
             Grid.Occupied[CellIdx] = bOcc ? 1 : 0;
             Grid.TopZ[CellIdx] = HitZ;
             Grid.TopAnyZ[CellIdx] = TopAny;
+            if (bUseFocusMask)
+            {
+                Grid.FocusOccupied[CellIdx] = bFocus ? 1 : 0;
+            }
         });
+
+        // Euclidean horizontal buffer around focus targets (e.g. a 5 m ground skirt around buildings).
+        if (bUseFocusMask && FocusBufferCm > 0.f)
+        {
+            const int32 W = Grid.NumX;
+            const int32 H = Grid.NumY;
+            const int32 MaxDim = FMath::Max(W, H);
+            TArray<float> DistSq;
+            DistSq.SetNumUninitialized(W * H);
+            for (int32 i = 0; i < W * H; ++i)
+            {
+                DistSq[i] = Grid.FocusOccupied[i] ? 0.f : 1e20f;
+            }
+
+            TArray<float> LineIn, LineOut;
+            TArray<int32> V;
+            TArray<float> Z;
+            LineIn.SetNumUninitialized(MaxDim);
+            LineOut.SetNumUninitialized(MaxDim);
+            V.SetNumUninitialized(MaxDim);
+            Z.SetNumUninitialized(MaxDim + 1);
+
+            // Pass 1: along X
+            for (int32 iy = 0; iy < H; ++iy)
+            {
+                float* Row = DistSq.GetData() + iy * W;
+                ComputeEDT1D(Row, LineOut.GetData(), W, V, Z);
+                FMemory::Memcpy(Row, LineOut.GetData(), W * sizeof(float));
+            }
+            // Pass 2: along Y
+            for (int32 ix = 0; ix < W; ++ix)
+            {
+                for (int32 iy = 0; iy < H; ++iy) LineIn[iy] = DistSq[iy * W + ix];
+                ComputeEDT1D(LineIn.GetData(), LineOut.GetData(), H, V, Z);
+                for (int32 iy = 0; iy < H; ++iy) DistSq[iy * W + ix] = LineOut[iy];
+            }
+
+            const float RadiusCells = FocusBufferCm / Grid.CellSize;
+            const float RadiusSq = RadiusCells * RadiusCells + 1e-4f;
+            for (int32 i = 0; i < W * H; ++i)
+            {
+                Grid.FocusOccupied[i] = (DistSq[i] <= RadiusSq) ? 1 : 0;
+            }
+        }
 
         // Snapshot genuine occupancy BEFORE dilation: the void cull (OccupiedFraction) needs the true
         // geometry footprint, while the dilation below only serves HeightAt's hole-filling.
@@ -1156,9 +1316,63 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
     {
         return;
     }
-    // 2D height/occupancy map over the region (game thread) — the nadir survey reads its surface
-    // height per cell to raise each waypoint above the local geometry.
-    FRegionGrid Grid = BuildRegionHeightMap(Params.World, RegionBox, AllTargets);
+
+    // Decide survey sweep box & optional focus mask (non-ground or buildings-only).
+    // AllTargets (incl. ground) always drives the DSM height map (TopZ) and off-map void guard
+    // (RawOccupied) so cameras standing over ground looking obliquely at a building get accurate AGL.
+    bool bRunNadir = Params.bIncludeNadir;
+    const bool bUseFocusMask = bRunNadir && (Params.SurveyScope != ESurveyScope::AllTargets);
+    TSet<AActor*> FocusTargets;
+    FBox SurveyBox = RegionBox;
+
+    if (bUseFocusMask)
+    {
+        FBox FocusBox(ForceInit);
+        for (AActor* A : Params.SurveyFocusTargets)
+        {
+            if (!A) continue;
+            FocusTargets.Add(A);
+            AllTargets.Add(A);
+            FVector O, E;
+            A->GetActorBounds(false, O, E);
+            FocusBox += FBox(O - E, O + E);
+        }
+
+        if (FocusTargets.Num() == 0 || !FocusBox.IsValid)
+        {
+            UE_LOG(LogTemp, Warning,
+                TEXT("PathGenerator: Survey skipped because SurveyFocusTargets is empty for selected SurveyScope."));
+            bRunNadir = false;
+        }
+        else
+        {
+            // Expand the focus bounds in XY by Buffer + max tilt standoff + half footprint so tilted
+            // passes can stand outside the structure over adjacent ground to frame its edge, while
+            // keeping the 256x256 height map concentrated on the area of interest instead of open fields.
+            const float TiltRad = FMath::DegreesToRadians(FMath::Clamp(Params.NadirTiltAngle, 0.f, 85.f));
+            const float ANear = FMath::Clamp(TiltRad - VFovRad * 0.5f, -1.5f, 1.5f);
+            const float AFar  = FMath::Clamp(TiltRad + VFovRad * 0.5f, -1.5f, 1.5f);
+            const float MaxFAlong = Params.NadirAltitude * FMath::Max(FMath::Tan(AFar) - FMath::Tan(ANear), 0.01f);
+            const float PhiMin = (ANear <= 0.f && AFar >= 0.f)
+                ? 0.f : FMath::Min(FMath::Abs(ANear), FMath::Abs(AFar));
+            const float MaxFAcross = 2.f * Params.NadirAltitude * FMath::Tan(HFovRad * 0.5f) / FMath::Max(FMath::Cos(PhiMin), 0.05f);
+            const float MaxTiltShift = Params.NadirAltitude * FMath::Tan(TiltRad);
+            const float PadXY = FMath::Max(Params.SurveyGroundBuffer, 0.f)
+                + MaxTiltShift + 0.5f * FMath::Max(MaxFAlong, MaxFAcross);
+
+            SurveyBox = FBox(
+                FVector(FocusBox.Min.X - PadXY, FocusBox.Min.Y - PadXY, RegionBox.Min.Z),
+                FVector(FocusBox.Max.X + PadXY, FocusBox.Max.Y + PadXY, RegionBox.Max.Z));
+        }
+    }
+
+    // 2D height/occupancy map over the survey region (game thread) — only built when the survey pass runs.
+    FRegionGrid Grid;
+    if (bRunNadir)
+    {
+        Grid = BuildRegionHeightMap(
+            Params.World, SurveyBox, AllTargets, FocusTargets, bUseFocusMask, Params.SurveyGroundBuffer);
+    }
 
     // Per-building facade payload — only built when the optional side orbit is requested.
     struct FBuildingRings
@@ -1507,13 +1721,13 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
          Margin = Params.Margin,
          CornerYawStepDeg = Params.CornerYawStepDeg,
          NumObliqueRings = Params.NumObliqueRings,
-         bIncludeNadir = Params.bIncludeNadir,
+         bIncludeNadir = bRunNadir,
          bIncludeOblique = Params.bIncludeOblique,
          bSideOrbit = Params.bSideOrbit,
          NadirAltitude = Params.NadirAltitude,
          NadirTiltAngle = Params.NadirTiltAngle,
          SurveyHOverlap = Params.SurveyHOverlap,
-         RegionBox]() mutable
+         SurveyBox]() mutable
         {
             FGeneratedPath GeneratedPath;
 
@@ -1676,8 +1890,8 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                     OutAcross = 2.f * NadirAltitude * FMath::Tan(HalfHFov) / FMath::Max(FMath::Cos(PhiMin), 0.05f);
                 };
 
-                const float MinX = RegionBox.Min.X, MaxX = RegionBox.Max.X;
-                const float MinY = RegionBox.Min.Y, MaxY = RegionBox.Max.Y;
+                const float MinX = SurveyBox.Min.X, MaxX = SurveyBox.Max.X;
+                const float MinY = SurveyBox.Min.Y, MaxY = SurveyBox.Max.Y;
                 const float TiltDeg = FMath::Clamp(NadirTiltAngle, 0.f, 85.f);
 
                 // Yaw = direction the camera leans; bLeanAlongX = lean axis is X (else Y); TiltDeg per pass.
@@ -1715,6 +1929,10 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                     const float StepY = Pass.bLeanAlongX ? PerpStep : LeanStep;
                     const float TiltShift = NadirAltitude * FMath::Tan(FMath::DegreesToRadians(Pass.TiltDeg));
                     const float MinMeshFraction = 0.8f;
+                    // Focus test rectangle (central 50% of view, widened to >= 0.55*Step at low overlap so
+                    // adjacent poses tile without gaps and never miss a small target).
+                    const float FocusHalfAlong  = FMath::Min(FAlong  * 0.5f, FMath::Max(FAlong  * 0.25f, LeanStep * 0.55f));
+                    const float FocusHalfAcross = FMath::Min(FAcross * 0.5f, FMath::Max(FAcross * 0.25f, PerpStep * 0.55f));
 
                     int32 StripIdx = 0;
                     for (float Y = MinY; Y <= MaxY + KINDA_SMALL_NUMBER; Y += StepY, ++StripIdx)
@@ -1730,16 +1948,25 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                         // Cull poses aimed mostly at empty background (the scene isn't a clean rectangle, so
                         // the region box overhangs into void at the edges/corners). The footprint sits a
                         // tilt-shift downrange of the camera along this strip's lean; if under 80% overlaps
-                        // mesh (>20% empty), drop the pose.
+                        // mesh (>20% empty), drop the pose. When a focus mask is active (SkipGround /
+                        // BuildingsOnly), also drop poses whose projected look-at core misses the buffered
+                        // focus targets (culls open empty ground while keeping tilted views looking at buildings).
                         const float ShiftX = TiltShift * FMath::Cos(StripYawRad);
                         const float ShiftY = TiltShift * FMath::Sin(StripYawRad);
 
                         TArray<FVector> StripPos;
                         for (float X = MinX; X <= MaxX + KINDA_SMALL_NUMBER; X += StepX)
                         {
+                            const float LookX = X + ShiftX;
+                            const float LookY = Y + ShiftY;
                             const float MeshFraction = Grid.OccupiedFraction(
-                                X + ShiftX, Y + ShiftY, StripYawRad, FAlong * 0.5f, FAcross * 0.5f);
+                                LookX, LookY, StripYawRad, FAlong * 0.5f, FAcross * 0.5f);
                             if (MeshFraction < MinMeshFraction) continue;
+                            if (Grid.bHasFocusMask &&
+                                !Grid.HasFocusOverlap(LookX, LookY, StripYawRad, FocusHalfAlong, FocusHalfAcross))
+                            {
+                                continue;
+                            }
 
                             // AGL over the capture target, lifted clear of any geometry at this column.
                             const float SurfZ = Grid.HeightAt(X, Y);

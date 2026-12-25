@@ -34,6 +34,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogSelection, Log, All);
 #include "Sensors/BaseColorCamera.h"
 #include "Sensors/BaseColorLinearCamera.h"
 #include "Sensors/MaterialPropertiesCamera.h"
+#include "Sensors/ShadingCamera.h"
 #include "Utils/GTMaterialExporter.h"
 #include "Utils/VCCSimUIHelpers.h"
 #include "DesktopPlatformModule.h"
@@ -922,6 +923,11 @@ void FVCCSimPanelSelection::OnMaterialPropertiesCameraCheckboxChanged(ECheckBoxS
     bUseMaterialPropertiesCamera = (NewState == ECheckBoxState::Checked);
 }
 
+void FVCCSimPanelSelection::OnShadingCameraCheckboxChanged(ECheckBoxState NewState)
+{
+    bUseShadingCamera = (NewState == ECheckBoxState::Checked);
+}
+
 void FVCCSimPanelSelection::OnUseRGBCameraClassCheckboxChanged(ECheckBoxState NewState)
 {
     bUseRGBCameraClass = (NewState == ECheckBoxState::Checked);
@@ -937,6 +943,7 @@ void FVCCSimPanelSelection::RefreshCameraAvailability()
     bHasBaseColorCamera = false;
     bHasBaseColorLinearCamera = false;
     bHasMaterialPropertiesCamera = false;
+    bHasShadingCamera = false;
 
     if (!SelectedFlashPawn.IsValid())
     {
@@ -951,6 +958,7 @@ void FVCCSimPanelSelection::RefreshCameraAvailability()
     TArray<UBaseColorCameraComponent*> BaseColorCameras;
     TArray<UBaseColorLinearCameraComponent*> BaseColorLinearCameras;
     TArray<UMaterialPropertiesCameraComponent*> MatPropsCameras;
+    TArray<UShadingCameraComponent*> ShadingCameras;
 
     SelectedFlashPawn->GetComponents<URGBCameraComponent>(RGBCameras);
     SelectedFlashPawn->GetComponents<UDepthCameraComponent>(DepthCameras);
@@ -960,6 +968,7 @@ void FVCCSimPanelSelection::RefreshCameraAvailability()
     SelectedFlashPawn->GetComponents<UBaseColorCameraComponent>(BaseColorCameras);
     SelectedFlashPawn->GetComponents<UBaseColorLinearCameraComponent>(BaseColorLinearCameras);
     SelectedFlashPawn->GetComponents<UMaterialPropertiesCameraComponent>(MatPropsCameras);
+    SelectedFlashPawn->GetComponents<UShadingCameraComponent>(ShadingCameras);
 
     bHasRGBCamera = (RGBCameras.Num() > 0);
     bHasDepthCamera = (DepthCameras.Num() > 0);
@@ -969,6 +978,136 @@ void FVCCSimPanelSelection::RefreshCameraAvailability()
     bHasBaseColorCamera = (BaseColorCameras.Num() > 0);
     bHasBaseColorLinearCamera = (BaseColorLinearCameras.Num() > 0);
     bHasMaterialPropertiesCamera = (MatPropsCameras.Num() > 0);
+    bHasShadingCamera = (ShadingCameras.Num() > 0);
+
+    // Sync the resolution boxes & SSAA toggle from the selected FlashPawn's cameras.
+    TArray<UCameraBaseComponent*> AllCameras;
+    SelectedFlashPawn->GetComponents<UCameraBaseComponent>(AllCameras);
+
+    UCameraBaseComponent* RefCam = (RGBCameras.Num() > 0) ? static_cast<UCameraBaseComponent*>(RGBCameras[0]) : nullptr;
+    if (!RefCam && AllCameras.Num() > 0)
+    {
+        RefCam = AllCameras[0];
+    }
+    if (RefCam)
+    {
+        const std::pair<int32, int32> Size = RefCam->GetImageSize();
+        if (Size.first > 0 && Size.second > 0)
+        {
+            TargetCameraWidth = Size.first;
+            TargetCameraHeight = Size.second;
+        }
+    }
+
+    bool bFoundSSAACam = false;
+    bool bAnySSAAEnabled = false;
+    for (UCameraBaseComponent* Cam : AllCameras)
+    {
+        if (Cam && Cam->SupportsSSAA())
+        {
+            bFoundSSAACam = true;
+            if (Cam->bEnableSSAA)
+            {
+                bAnySSAAEnabled = true;
+                break;
+            }
+        }
+    }
+    if (bFoundSSAACam)
+    {
+        bUseCameraSSAA = bAnySSAAEnabled;
+    }
+}
+
+FReply FVCCSimPanelSelection::OnApplyCameraResolutionClicked()
+{
+    ApplyCameraResolution(TargetCameraWidth, TargetCameraHeight);
+    return FReply::Handled();
+}
+
+void FVCCSimPanelSelection::OnCameraSSAACheckboxChanged(ECheckBoxState NewState)
+{
+    ApplyCameraSSAA(NewState == ECheckBoxState::Checked);
+}
+
+void FVCCSimPanelSelection::ApplyCameraSSAA(bool bEnable)
+{
+    bUseCameraSSAA = bEnable;
+
+    AFlashPawn* Pawn = SelectedFlashPawn.Get();
+    if (!Pawn || !IsValid(Pawn))
+    {
+        return;
+    }
+
+    TArray<UCameraBaseComponent*> AllCameras;
+    Pawn->GetComponents<UCameraBaseComponent>(AllCameras);
+
+    const FScopedTransaction Transaction(
+        NSLOCTEXT("VCCSim", "ToggleCameraSSAA", "Toggle FlashPawn Camera SSAA 2x"));
+    Pawn->Modify();
+
+    int32 Updated = 0;
+    for (UCameraBaseComponent* Camera : AllCameras)
+    {
+        if (!Camera || !Camera->SupportsSSAA()) continue;
+        Camera->Modify();
+        Camera->SetEnableSSAA(bEnable);
+        ++Updated;
+    }
+
+    bIsWarmedUp = false;
+
+    const FString Msg = FString::Printf(
+        TEXT("SSAA 2x %s on %d camera(s) of %s (Depth/Seg unchanged)."),
+        bEnable ? TEXT("enabled") : TEXT("disabled"),
+        Updated, *Pawn->GetActorLabel());
+    UE_LOG(LogSelection, Log, TEXT("%s"), *Msg);
+    FVCCSimUIHelpers::ShowNotification(Msg, false);
+}
+
+void FVCCSimPanelSelection::ApplyCameraResolution(int32 NewWidth, int32 NewHeight)
+{
+    NewWidth = FMath::Clamp(NewWidth, 64, 8192);
+    NewHeight = FMath::Clamp(NewHeight, 64, 8192);
+    TargetCameraWidth = NewWidth;
+    TargetCameraHeight = NewHeight;
+
+    AFlashPawn* Pawn = SelectedFlashPawn.Get();
+    if (!Pawn || !IsValid(Pawn))
+    {
+        FVCCSimUIHelpers::ShowNotification(TEXT("No FlashPawn selected."), true);
+        return;
+    }
+
+    TArray<UCameraBaseComponent*> AllCameras;
+    Pawn->GetComponents<UCameraBaseComponent>(AllCameras);
+    if (AllCameras.IsEmpty())
+    {
+        FVCCSimUIHelpers::ShowNotification(TEXT("Selected FlashPawn has no camera components."), true);
+        return;
+    }
+
+    const FScopedTransaction Transaction(
+        NSLOCTEXT("VCCSim", "SetCameraResolution", "Set FlashPawn Camera Resolution"));
+    Pawn->Modify();
+
+    int32 Updated = 0;
+    for (UCameraBaseComponent* Camera : AllCameras)
+    {
+        if (!Camera) continue;
+        Camera->Modify();
+        Camera->SetResolution(NewWidth, NewHeight);
+        ++Updated;
+    }
+
+    bIsWarmedUp = false;
+
+    const FString Msg = FString::Printf(
+        TEXT("Applied resolution %dx%d to %d camera component(s) on %s."),
+        NewWidth, NewHeight, Updated, *Pawn->GetActorLabel());
+    UE_LOG(LogSelection, Log, TEXT("%s"), *Msg);
+    FVCCSimUIHelpers::ShowNotification(Msg, false);
 }
 
 void FVCCSimPanelSelection::WarmupCameras()
@@ -1008,6 +1147,7 @@ void FVCCSimPanelSelection::ClearSelections()
     bHasBaseColorCamera = false;
     bHasBaseColorLinearCamera = false;
     bHasMaterialPropertiesCamera = false;
+    bHasShadingCamera = false;
     bUseRGBCamera = true;
     bUseDepthCamera = false;
     bUseSegmentationCamera = false;
@@ -1016,7 +1156,9 @@ void FVCCSimPanelSelection::ClearSelections()
     bUseBaseColorCamera = false;
     bUseBaseColorLinearCamera = false;
     bUseMaterialPropertiesCamera = false;
+    bUseShadingCamera = false;
     bUseRGBCameraClass = false;
+    bUseCameraSSAA = true;
 }
 
 bool FVCCSimPanelSelection::HasAnyActiveCamera() const
@@ -1028,5 +1170,6 @@ bool FVCCSimPanelSelection::HasAnyActiveCamera() const
            (bHasRGBLinearCamera && bUseRGBLinearCamera) ||
            (bHasBaseColorCamera && bUseBaseColorCamera) ||
            (bHasBaseColorLinearCamera && bUseBaseColorLinearCamera) ||
-           (bHasMaterialPropertiesCamera && bUseMaterialPropertiesCamera);
+           (bHasMaterialPropertiesCamera && bUseMaterialPropertiesCamera) ||
+           (bHasShadingCamera && bUseShadingCamera);
 }

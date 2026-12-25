@@ -337,11 +337,17 @@ FVCCSimPanelPathImageCapture::FVCCSimPanelPathImageCapture()
     OrbitCameraHFOVValue  = OrbitCameraHFOV;
     OrbitHOverlapValue    = OrbitHOverlap;
     OrbitVOverlapValue    = OrbitVOverlap;
+    OrbitSurveyOverlapValue = OrbitSurveyOverlap;
     OrbitNadirAltValue    = OrbitNadirAlt;
     OrbitNadirTiltValue   = OrbitNadirTiltAngle;
     OrbitObliqueRingsValue = OrbitObliqueRings;
+    OrbitSurveyBufferMValue = OrbitSurveyBuffer / 100.f;
     CaptureTickIntervalValue = CaptureTickInterval;
     PoseWarmupFramesValue = PoseWarmupFrames;
+
+    SurveyScopeOptions.Add(MakeShared<FString>(TEXT("All Targets")));
+    SurveyScopeOptions.Add(MakeShared<FString>(TEXT("Skip Ground")));
+    SurveyScopeOptions.Add(MakeShared<FString>(TEXT("Buildings Only")));
 
     for (int32 i = 0; i < NumLightingConditions; ++i)
     {
@@ -429,6 +435,9 @@ void FVCCSimPanelPathImageCapture::LoadFromConfigManager()
     OrbitSurveyOverlap  = Config.SurveyHOverlap;
     OrbitNadirAlt       = Config.NadirAltitude;
     OrbitNadirTiltAngle = Config.NadirTiltAngle;
+    bOrbitIncludeSurvey = Config.bIncludeSurvey;
+    OrbitSurveyScope    = FMath::Clamp(Config.SurveyScope, 0, 2);
+    OrbitSurveyBuffer   = FMath::Max(0.f, Config.SurveyGroundBuffer);
     bOrbitIncludeOblique = Config.bIncludeOblique;
     OrbitObliqueRings   = Config.NumObliqueRings;
     bOrbitSideOrbit     = Config.bSideOrbit;
@@ -444,8 +453,14 @@ void FVCCSimPanelPathImageCapture::LoadFromConfigManager()
     OrbitNadirAltValue       = OrbitNadirAlt;
     OrbitNadirTiltValue      = OrbitNadirTiltAngle;
     OrbitObliqueRingsValue   = OrbitObliqueRings;
+    OrbitSurveyBufferMValue  = OrbitSurveyBuffer / 100.f;
     CaptureTickIntervalValue = CaptureTickInterval;
     PoseWarmupFramesValue    = PoseWarmupFrames;
+
+    if (SurveyScopeComboBox.IsValid() && SurveyScopeOptions.IsValidIndex(OrbitSurveyScope))
+    {
+        SurveyScopeComboBox->SetSelectedItem(SurveyScopeOptions[OrbitSurveyScope]);
+    }
 
     if (!Config.OutputDirectory.IsEmpty())
     {
@@ -515,6 +530,9 @@ void FVCCSimPanelPathImageCapture::SaveToConfigManager() const
     Config.SurveyHOverlap      = OrbitSurveyOverlap;
     Config.NadirAltitude       = OrbitNadirAlt;
     Config.NadirTiltAngle      = OrbitNadirTiltAngle;
+    Config.bIncludeSurvey      = bOrbitIncludeSurvey;
+    Config.SurveyScope         = OrbitSurveyScope;
+    Config.SurveyGroundBuffer  = OrbitSurveyBuffer;
     Config.bIncludeOblique     = bOrbitIncludeOblique;
     Config.NumObliqueRings     = OrbitObliqueRings;
     Config.bSideOrbit          = bOrbitSideOrbit;
@@ -602,7 +620,15 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
     if (EnabledActors.Num() == 0)
         return FailCleanup(TEXT("No target actors selected"));
 
-    // Buildings (geometric subset) get facade orbits; the whole target set gets the region survey.
+    if (!bOrbitIncludeSurvey && !bOrbitSideOrbit)
+    {
+        FVCCSimUIHelpers::ShowNotification(
+            TEXT("Enable Survey and/or Side Orbit before generating poses."), true);
+        return FailCleanup(TEXT("Neither Survey nor Side Orbit is enabled"));
+    }
+
+    // Buildings (geometric subset) get facade orbits; SurveyTargets carries all targets (for DSM/void guard)
+    // while SurveyFocusTargets optionally restricts zigzag coverage to non-ground or buildings only.
     FPathGenerator::FBuildingDetectParams BParams;
     if (TSharedPtr<FVCCSimPanelSelection> SM = SelectionManager.Pin())
     {
@@ -614,6 +640,66 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
     Params.Buildings = FPathGenerator::DetectBuildingsCached(World, EnabledActors, BParams);
     Params.SurveyTargets = EnabledActors;
 
+    bool bRunSurvey = bOrbitIncludeSurvey;
+    const FPathGenerator::ESurveyScope Scope =
+        static_cast<FPathGenerator::ESurveyScope>(FMath::Clamp(OrbitSurveyScope, 0, 2));
+    Params.SurveyScope = Scope;
+    Params.SurveyGroundBuffer = FMath::Max(0.f, OrbitSurveyBuffer);
+
+    if (bRunSurvey && Scope == FPathGenerator::ESurveyScope::SkipGround)
+    {
+        for (AActor* A : EnabledActors)
+        {
+            if (A && !FPathGenerator::IsGroundLikeActor(World, A, BParams))
+            {
+                Params.SurveyFocusTargets.Add(A);
+            }
+        }
+        if (Params.SurveyFocusTargets.IsEmpty())
+        {
+            const FString WarnMsg = TEXT("Survey (Skip Ground) skipped: all enabled target actors are classified as ground.");
+            UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *WarnMsg);
+            FVCCSimUIHelpers::ShowNotification(WarnMsg, true);
+            bRunSurvey = false;
+        }
+    }
+    else if (bRunSurvey && Scope == FPathGenerator::ESurveyScope::BuildingsOnly)
+    {
+        TSet<AActor*> SeenBuildingActors;
+        for (const FPathGenerator::FOrbitTarget& Building : Params.Buildings)
+        {
+            for (const TWeakObjectPtr<AActor>& WA : Building.Actors)
+            {
+                if (AActor* A = WA.Get())
+                {
+                    if (!SeenBuildingActors.Contains(A))
+                    {
+                        SeenBuildingActors.Add(A);
+                        Params.SurveyFocusTargets.Add(A);
+                    }
+                }
+            }
+        }
+        if (Params.SurveyFocusTargets.IsEmpty())
+        {
+            const FString WarnMsg = TEXT("Survey (Buildings Only) skipped: no buildings detected in Target Actors.");
+            UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *WarnMsg);
+            FVCCSimUIHelpers::ShowNotification(WarnMsg, true);
+            bRunSurvey = false;
+        }
+    }
+
+    if (!bRunSurvey && (!bOrbitSideOrbit || Params.Buildings.IsEmpty()))
+    {
+        if (bOrbitSideOrbit && Params.Buildings.IsEmpty())
+        {
+            const FString WarnMsg = TEXT("Side Orbit skipped: no buildings detected in Target Actors.");
+            UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *WarnMsg);
+            FVCCSimUIHelpers::ShowNotification(WarnMsg, true);
+        }
+        return FailCleanup(TEXT("No poses to generate with current Survey / Side Orbit settings."));
+    }
+
     Params.World = World;
     Params.Margin = OrbitMargin;
     Params.StartHeight = OrbitStartHeight;
@@ -621,6 +707,7 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
     Params.HOverlap = OrbitHOverlap;
     Params.VOverlap = OrbitVOverlap;
     Params.SurveyHOverlap = OrbitSurveyOverlap;
+    Params.bIncludeNadir = bRunSurvey;
     Params.bIncludeOblique = bOrbitIncludeOblique;
     Params.NadirAltitude = OrbitNadirAlt;
     Params.NadirTiltAngle = OrbitNadirTiltAngle;
@@ -645,6 +732,14 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
             if (!FlashPawnWeak.IsValid())
             {
                 UE_LOG(LogPathImageCapture, Warning, TEXT("FlashPawn became invalid after path generation."));
+                return;
+            }
+
+            if (Path.Positions.Num() == 0)
+            {
+                const FString WarnMsg = TEXT("Path generation produced 0 poses with the current Survey / Side Orbit settings.");
+                UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *WarnMsg);
+                FVCCSimUIHelpers::ShowNotification(WarnMsg, true);
                 return;
             }
 
@@ -1016,8 +1111,20 @@ void FVCCSimPanelPathImageCapture::HidePathVisualization()
 
 FReply FVCCSimPanelPathImageCapture::OnCaptureImagesClicked()
 {
+    AFlashPawn* Pawn = SelectionManager.IsValid()
+        ? SelectionManager.Pin()->GetSelectedFlashPawn().Get()
+        : nullptr;
+    const bool bLockViewport = !bAutoCaptureInProgress && ImageCaptureService.IsValid() && Pawn != nullptr;
     const bool bChanged = EnsureGameView();
+    if (bLockViewport)
+    {
+        ImageCaptureService->BeginViewportCaptureSession(Pawn);
+    }
     CaptureImageFromCurrentPose();
+    if (bLockViewport)
+    {
+        ImageCaptureService->EndViewportCaptureSession();
+    }
     RestoreGameView(bChanged);
     return FReply::Handled();
 }
@@ -2006,8 +2113,52 @@ bool FVCCSimPanelPathImageCapture::StartGTMaterialExport(const FString& BaseDir)
 
     FVCCSimUIHelpers::ShowNotification(TEXT("Starting GT material export..."));
     GTMaterialExporter->RunExport(ActorLabels, TArray<FGTFoliageExportEntry>(), World, BaseDir,
-        SceneName, GTTextureResolution, Signature, FSimpleDelegate());
+        SceneName, GTTextureResolution, Signature, false, FSimpleDelegate());
     return true;
+}
+
+FReply FVCCSimPanelPathImageCapture::OnExportTexturedMeshClicked()
+{
+    if (GTMaterialExporter.IsValid() && GTMaterialExporter->IsExportInProgress())
+    {
+        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: an export is already in progress."));
+        return FReply::Handled();
+    }
+    if (OutputDirectory.IsEmpty())
+    {
+        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: output directory is not set."));
+        return FReply::Handled();
+    }
+    TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin();
+    const TArray<FString> ActorLabels = Sel.IsValid() ? Sel->GetEnabledTargetActorLabels() : TArray<FString>();
+    if (ActorLabels.IsEmpty())
+    {
+        UE_LOG(LogPathImageCapture, Warning,
+            TEXT("Textured mesh export: no enabled target actors in the Object Selection panel."));
+        return FReply::Handled();
+    }
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    if (!World)
+    {
+        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: no editor world available."));
+        return FReply::Handled();
+    }
+
+    const FString BaseDir = FPaths::Combine(OutputDirectory, SceneName, TEXT("textured_mesh"));
+    const FString Signature = FGTMaterialExporter::ComputeSignature(
+        World, ActorLabels, SceneName, GTTextureResolution);
+
+    if (!GTMaterialExporter.IsValid())
+    {
+        GTMaterialExporter = MakeShared<FGTMaterialExporter>();
+    }
+
+    UE_LOG(LogPathImageCapture, Log,
+        TEXT("Textured mesh export: %d actor(s), bake %dx%d -> %s"),
+        ActorLabels.Num(), GTTextureResolution, GTTextureResolution, *BaseDir);
+    GTMaterialExporter->RunExport(ActorLabels, TArray<FGTFoliageExportEntry>(), World, BaseDir,
+        SceneName, GTTextureResolution, Signature, true, FSimpleDelegate());
+    return FReply::Handled();
 }
 
 // ============================================================================

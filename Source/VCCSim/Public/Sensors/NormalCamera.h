@@ -61,6 +61,7 @@ public:
 
     // UCameraBaseComponent interface
     virtual ESensorType GetSensorType() const override { return ESensorType::NormalCamera; }
+    virtual bool SupportsSSAA() const override { return true; }
 
 protected:
     virtual void InitializeRenderTargets() override;
@@ -86,11 +87,15 @@ void UNormalCameraComponent::ProcessNormalTextureTemplate(CallbackType&& Callbac
         NormalData.SetNumUninitialized(Width * Height);
     }
 
+    const int32 SSAA = GetSSAAFactor();
     struct FReadSurfaceContext
     {
         TArray<FFloat16Color>* OutData;
         FIntRect Rect;
-    } Context { &NormalData, FIntRect(0, 0, Width, Height) };
+        int32 OutW;
+        int32 OutH;
+        int32 SSAA;
+    } Context { &NormalData, FIntRect(0, 0, Width * SSAA, Height * SSAA), Width, Height, SSAA };
 
     auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
 
@@ -104,12 +109,30 @@ void UNormalCameraComponent::ProcessNormalTextureTemplate(CallbackType&& Callbac
             FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
             if (!RTRes) return;
 
-            RHICmdList.ReadSurfaceFloatData(
-                RTRes->GetRenderTargetTexture(),
-                Context.Rect,
-                *Context.OutData,
-                FReadSurfaceDataFlags()
-            );
+            if (Context.SSAA <= 1)
+            {
+                RHICmdList.ReadSurfaceFloatData(
+                    RTRes->GetRenderTargetTexture(),
+                    Context.Rect,
+                    *Context.OutData,
+                    FReadSurfaceDataFlags()
+                );
+            }
+            else
+            {
+                TArray<FFloat16Color> RawData;
+                RHICmdList.ReadSurfaceFloatData(
+                    RTRes->GetRenderTargetTexture(),
+                    Context.Rect,
+                    RawData,
+                    FReadSurfaceDataFlags()
+                );
+                if (RawData.Num() == Context.Rect.Width() * Context.Rect.Height())
+                {
+                    UCameraBaseComponent::CopyOrDownsampleNormalFloat16(
+                        RawData.GetData(), Context.Rect.Width(), Context.OutW, Context.OutH, Context.SSAA, *Context.OutData);
+                }
+            }
 
             if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
             { (*SharedCallback)(); }

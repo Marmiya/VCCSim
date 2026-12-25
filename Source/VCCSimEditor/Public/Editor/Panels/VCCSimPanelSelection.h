@@ -119,6 +119,7 @@ public:
     bool HasBaseColorCamera() const { return bHasBaseColorCamera; }
     bool HasBaseColorLinearCamera() const { return bHasBaseColorLinearCamera; }
     bool HasMaterialPropertiesCamera() const { return bHasMaterialPropertiesCamera; }
+    bool HasShadingCamera() const { return bHasShadingCamera; }
 
     /** Check camera usage state */
     bool IsUsingRGBCamera() const { return bUseRGBCamera; }
@@ -129,6 +130,7 @@ public:
     bool IsUsingBaseColorCamera() const { return bUseBaseColorCamera; }
     bool IsUsingBaseColorLinearCamera() const { return bUseBaseColorLinearCamera; }
     bool IsUsingMaterialPropertiesCamera() const { return bUseMaterialPropertiesCamera; }
+    bool IsUsingShadingCamera() const { return bUseShadingCamera; }
     
     /** Check if any camera is both available and active */
     bool HasAnyActiveCamera() const;
@@ -227,6 +229,14 @@ private:
      *  pipeline resolves actors by label, which UE does not globally enforce as unique). */
     FReply OnFixDuplicateLabelsClicked();
 
+    /** Apply TargetCameraWidth x TargetCameraHeight to every UCameraBaseComponent on the selected FlashPawn. */
+    FReply OnApplyCameraResolutionClicked();
+    void ApplyCameraResolution(int32 NewWidth, int32 NewHeight);
+
+    /** Toggle 2x2 SSAA on all SSAA-capable cameras of the selected FlashPawn. */
+    void OnCameraSSAACheckboxChanged(ECheckBoxState NewState);
+    void ApplyCameraSSAA(bool bEnable);
+
     /** Handle camera checkbox changes */
     void OnRGBCameraCheckboxChanged(ECheckBoxState NewState);
     void OnDepthCameraCheckboxChanged(ECheckBoxState NewState);
@@ -236,6 +246,7 @@ private:
     void OnBaseColorCameraCheckboxChanged(ECheckBoxState NewState);
     void OnBaseColorLinearCameraCheckboxChanged(ECheckBoxState NewState);
     void OnMaterialPropertiesCameraCheckboxChanged(ECheckBoxState NewState);
+    void OnShadingCameraCheckboxChanged(ECheckBoxState NewState);
     void OnUseRGBCameraClassCheckboxChanged(ECheckBoxState NewState);
     
     // ============================================================================
@@ -291,6 +302,7 @@ private:
     bool bHasBaseColorCamera = false;
     bool bHasBaseColorLinearCamera = false;
     bool bHasMaterialPropertiesCamera = false;
+    bool bHasShadingCamera = false;
 
     /** Camera usage flags */
     bool bUseRGBCamera = true;
@@ -301,12 +313,20 @@ private:
     bool bUseBaseColorCamera = false;
     bool bUseBaseColorLinearCamera = false;
     bool bUseMaterialPropertiesCamera = false;
+    bool bUseShadingCamera = false;
     
     /** Flag to use RGBCamera class for capture instead of high-res screenshot */
     bool bUseRGBCameraClass = false;
 
     /** Flag indicating cameras have been initialized and warmed up */
     bool bIsWarmedUp = false;
+
+    /** Resolution (pixels) staged in the Object Selection panel for one-click apply to all FlashPawn cameras. */
+    int32 TargetCameraWidth = 1280;
+    int32 TargetCameraHeight = 720;
+
+    /** Whether 2x2 SSAA is enabled on SSAA-capable cameras of the selected FlashPawn. */
+    bool bUseCameraSSAA = true;
 
     /** UI section expansion state */
     bool bFlashPawnSectionExpanded = false;

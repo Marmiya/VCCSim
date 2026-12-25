@@ -258,6 +258,7 @@ void FGTMaterialExporter::RunExport(
     const FString& SceneName,
     int32 TextureResolution,
     const FString& Signature,
+    bool bBakeTextures,
     FSimpleDelegate OnComplete)
 {
     if (bExportInProgress)
@@ -274,7 +275,7 @@ void FGTMaterialExporter::RunExport(
     });
 
     ExportMaterials(ActorLabels, FoliageEntries, World, BaseDir, SceneName,
-        TextureResolution, Signature, Wrapped);
+        TextureResolution, Signature, bBakeTextures, Wrapped);
 }
 
 void FGTMaterialExporter::ExportMaterials(
@@ -285,6 +286,7 @@ void FGTMaterialExporter::ExportMaterials(
     const FString& SceneName,
     int32 TextureResolution,
     const FString& Signature,
+    bool bBakeTextures,
     FSimpleDelegate OnComplete)
 {
     if (!World)
@@ -423,12 +425,94 @@ void FGTMaterialExporter::ExportMaterials(
 
     UGLTFExportOptions* Options = NewObject<UGLTFExportOptions>();
     Options->ExportUniformScale = 0.01f;
-    Options->BakeMaterialInputs = EGLTFMaterialBakeMode::Disabled;
+    if (bBakeTextures)
+    {
+        Options->BakeMaterialInputs = EGLTFMaterialBakeMode::Simple;
+        Options->DefaultMaterialBakeSize.X = TextureResolution;
+        Options->DefaultMaterialBakeSize.Y = TextureResolution;
+        Options->DefaultMaterialBakeSize.bAutoDetect = false;
+        Options->TextureImageFormat = EGLTFTextureImageFormat::PNG;
+    }
+    else
+    {
+        Options->BakeMaterialInputs = EGLTFMaterialBakeMode::Disabled;
+    }
     Options->bExportLights = false;
     Options->bExportCameras = false;
     Options->bExportAnimationSequences = false;
     Options->bExportLevelSequences = false;
     Options->DefaultLevelOfDetail = 0;
+
+    if (bBakeTextures)
+    {
+        const FString GltfPath = BaseDir / TEXT("scene.gltf");
+        const TSet<AActor*> SelectedActors(Actors);
+        FGLTFExportMessages Messages;
+
+        FScopedSlowTask SceneTask(1.0f, FText::FromString(FString::Printf(
+            TEXT("Exporting textured scene (%d actors)..."), Actors.Num())));
+        SceneTask.MakeDialog(false);
+        SceneTask.EnterProgressFrame(1.0f);
+
+        const bool bSceneOk = UGLTFExporter::ExportToGLTF(World, GltfPath, Options, SelectedActors, Messages);
+
+        for (const FString& W : Messages.Warnings)
+            UE_LOG(LogGTMaterialExporter, Warning, TEXT("GLTF scene: %s"), *W);
+        for (const FString& E : Messages.Errors)
+            UE_LOG(LogGTMaterialExporter, Error, TEXT("GLTF scene: %s"), *E);
+
+        if (!bSceneOk)
+        {
+            UE_LOG(LogGTMaterialExporter, Error, TEXT("Textured scene export failed -> %s"), *GltfPath);
+            OnComplete.ExecuteIfBound();
+            return;
+        }
+
+        auto Vec3Json = [](const FVector& V) -> TArray<TSharedPtr<FJsonValue>>
+        {
+            return {
+                MakeShareable(new FJsonValueNumber(V.X)),
+                MakeShareable(new FJsonValueNumber(V.Y)),
+                MakeShareable(new FJsonValueNumber(V.Z))
+            };
+        };
+
+        TSharedPtr<FJsonObject> SceneRoot = MakeShareable(new FJsonObject);
+        SceneRoot->SetStringField(TEXT("scene_name"), SceneName);
+        SceneRoot->SetStringField(TEXT("exported_at"), FDateTime::Now().ToString());
+        SceneRoot->SetStringField(TEXT("signature"), Signature);
+        SceneRoot->SetStringField(TEXT("gltf_file"), TEXT("scene.gltf"));
+        SceneRoot->SetNumberField(TEXT("texture_resolution"), TextureResolution);
+
+        TArray<TSharedPtr<FJsonValue>> ActorsJson;
+        for (int32 i = 0; i < Actors.Num(); ++i)
+        {
+            const AActor* Actor = Actors[i];
+            const FRotator Rot = Actor->GetActorRotation();
+            FVector Origin, Extent;
+            Actor->GetActorBounds(false, Origin, Extent);
+
+            TSharedPtr<FJsonObject> A = MakeShareable(new FJsonObject);
+            A->SetStringField(TEXT("label"), Labels[i]);
+            A->SetArrayField(TEXT("location"), Vec3Json(Actor->GetActorLocation()));
+            A->SetArrayField(TEXT("rotation"), Vec3Json(FVector(Rot.Pitch, Rot.Yaw, Rot.Roll)));
+            A->SetArrayField(TEXT("scale"), Vec3Json(Actor->GetActorScale3D()));
+            A->SetArrayField(TEXT("aabb_min"), Vec3Json(Origin - Extent));
+            A->SetArrayField(TEXT("aabb_max"), Vec3Json(Origin + Extent));
+            ActorsJson.Add(MakeShareable(new FJsonValueObject(A)));
+        }
+        SceneRoot->SetArrayField(TEXT("actors"), ActorsJson);
+
+        FString SceneJson;
+        TSharedRef<TJsonWriter<>> SceneWriter = TJsonWriterFactory<>::Create(&SceneJson);
+        FJsonSerializer::Serialize(SceneRoot.ToSharedRef(), SceneWriter);
+        FFileHelper::SaveStringToFile(SceneJson, *(BaseDir / TEXT("manifest.json")));
+
+        UE_LOG(LogGTMaterialExporter, Log, TEXT("Textured scene export done: %d actors -> %s"),
+            Actors.Num(), *GltfPath);
+        OnComplete.ExecuteIfBound();
+        return;
+    }
 
     int32 SuccessCount = 0;
     FScopedSlowTask SlowTask(Actors.Num(), FText::FromString(TEXT("Exporting GT materials...")));

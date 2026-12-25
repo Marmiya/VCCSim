@@ -58,8 +58,9 @@ void UBaseColorCameraComponent::SetCaptureComponent() const
 
 void UBaseColorCameraComponent::InitializeRenderTargets()
 {
+    const FIntPoint RTSize = GetRenderTargetSize();
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(Width, Height, PF_B8G8R8A8, false);
+    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_B8G8R8A8, false);
     RenderTarget->bForceLinearGamma = false;
     RenderTarget->SRGB = true;
     RenderTarget->RenderTargetFormat = RTF_RGBA8;
@@ -120,19 +121,12 @@ void UBaseColorCameraComponent::AsyncGetBaseColorImageData(
 
             const int32 W = Width;
             const int32 H = Height;
+            const int32 SSAA = GetSSAAFactor();
             EnqueueReadback(
-                [W, H, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
+                [W, H, SSAA, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
                 {
                     TArray<FColor> Data;
-                    Data.SetNumUninitialized(W * H);
-                    const uint8* Src = static_cast<const uint8*>(Mapped);
-                    uint8* Dst = reinterpret_cast<uint8*>(Data.GetData());
-                    const int32 SrcRowBytes = RowPitchInPixels * sizeof(FColor);
-                    const int32 DstRowBytes = W * sizeof(FColor);
-                    for (int32 Row = 0; Row < H; ++Row)
-                    {
-                        FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
-                    }
+                    UCameraBaseComponent::CopyOrDownsampleColorSRGB(Mapped, RowPitchInPixels, W, H, SSAA, Data);
                     Callback(Data);
                 });
         });

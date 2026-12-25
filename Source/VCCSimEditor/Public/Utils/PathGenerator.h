@@ -76,15 +76,30 @@ public:
         TSet<const AActor*> ForcedGroundActors;
     };
 
+    /** Which targets the top-down / oblique zigzag survey focuses on. */
+    enum class ESurveyScope : uint8
+    {
+        /** Cover every enabled target actor (including ground). */
+        AllTargets = 0,
+        /** Skip open ground (auto-detected + manual Ground Actors); keep poses viewing non-ground targets + buffer skirt. */
+        SkipGround,
+        /** Only keep poses viewing detected buildings + buffer skirt (skips ground and scattered lawn clutter). */
+        BuildingsOnly
+    };
+
     /** Parameters for generating a conformal orbit path. */
     struct FConformalOrbitParams
     {
         /** Building clusters that receive facade/oblique orbit rings (geometric subset of the targets). */
         TArray<FOrbitTarget> Buildings;
 
-        /** Every capture target (incl. ground/clutter) the region nadir survey covers. Drives the
-         *  height-map occupancy + region extent independently of Buildings. */
+        /** Every capture target (incl. ground/clutter) the region height map & void guard cover. */
         TArray<AActor*> SurveyTargets;
+
+        /** Subset of targets that define the focus mask when SurveyScope != AllTargets
+         *  (non-ground actors for SkipGround; detected building actors for BuildingsOnly). */
+        TArray<AActor*> SurveyFocusTargets;
+
         FBox SurveyRegion = FBox(ForceInit);
 
         UWorld* World;
@@ -108,6 +123,9 @@ public:
         int32 NumObliqueRings = 2;
 
         bool bIncludeNadir = true;
+        ESurveyScope SurveyScope = ESurveyScope::AllTargets;
+        /** Extra horizontal skirt (cm) dilated around SurveyFocusTargets when SurveyScope != AllTargets. */
+        float SurveyGroundBuffer = 500.0f;
         float NadirAltitude = 500.0f;
         float NadirTiltAngle = 45.0f;
 

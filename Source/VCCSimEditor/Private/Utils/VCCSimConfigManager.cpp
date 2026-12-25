@@ -110,6 +110,9 @@ void FVCCSimConfigManager::SaveToJsonFile()
         PathCaptureJson->SetNumberField(TEXT("SurveyHOverlap"),      PathImageCaptureConfig.SurveyHOverlap);
         PathCaptureJson->SetNumberField(TEXT("NadirAltitude"),       PathImageCaptureConfig.NadirAltitude);
         PathCaptureJson->SetNumberField(TEXT("NadirTiltAngle"),      PathImageCaptureConfig.NadirTiltAngle);
+        PathCaptureJson->SetBoolField(TEXT("IncludeSurvey"),         PathImageCaptureConfig.bIncludeSurvey);
+        PathCaptureJson->SetNumberField(TEXT("SurveyScope"),         PathImageCaptureConfig.SurveyScope);
+        PathCaptureJson->SetNumberField(TEXT("SurveyGroundBuffer"),  PathImageCaptureConfig.SurveyGroundBuffer);
         PathCaptureJson->SetBoolField(TEXT("IncludeOblique"),        PathImageCaptureConfig.bIncludeOblique);
         PathCaptureJson->SetNumberField(TEXT("NumObliqueRings"),     PathImageCaptureConfig.NumObliqueRings);
         PathCaptureJson->SetBoolField(TEXT("SideOrbit"),             PathImageCaptureConfig.bSideOrbit);
@@ -273,6 +276,9 @@ bool FVCCSimConfigManager::LoadFromJsonFile()
         if ((*PathCaptureJson)->TryGetNumberField(TEXT("NumObliqueRings"), V))     PathImageCaptureConfig.NumObliqueRings     = (int32)V;
         if ((*PathCaptureJson)->TryGetNumberField(TEXT("CaptureTickInterval"), V)) PathImageCaptureConfig.CaptureTickInterval = (float)V;
         if ((*PathCaptureJson)->TryGetNumberField(TEXT("PoseWarmupFrames"), V))    PathImageCaptureConfig.PoseWarmupFrames    = (int32)V;
+        if ((*PathCaptureJson)->TryGetNumberField(TEXT("SurveyScope"), V))         PathImageCaptureConfig.SurveyScope         = FMath::Clamp((int32)V, 0, 2);
+        if ((*PathCaptureJson)->TryGetNumberField(TEXT("SurveyGroundBuffer"), V))  PathImageCaptureConfig.SurveyGroundBuffer  = FMath::Max(0.f, (float)V);
+        (*PathCaptureJson)->TryGetBoolField(TEXT("IncludeSurvey"), PathImageCaptureConfig.bIncludeSurvey);
         (*PathCaptureJson)->TryGetBoolField(TEXT("IncludeOblique"), PathImageCaptureConfig.bIncludeOblique);
         (*PathCaptureJson)->TryGetBoolField(TEXT("SideOrbit"), PathImageCaptureConfig.bSideOrbit);
 

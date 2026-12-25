@@ -75,8 +75,9 @@ void UMaterialPropertiesCameraComponent::SetCaptureComponent() const
 
 void UMaterialPropertiesCameraComponent::InitializeRenderTargets()
 {
+    const FIntPoint RTSize = GetRenderTargetSize();
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(Width, Height, PF_FloatRGBA, true);
+    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
     RenderTarget->bForceLinearGamma = true;
     RenderTarget->SRGB = false;
     RenderTarget->RenderTargetFormat = RTF_RGBA16f;
@@ -137,19 +138,12 @@ void UMaterialPropertiesCameraComponent::AsyncGetMaterialPropertiesImageData(
 
             const int32 W = Width;
             const int32 H = Height;
+            const int32 SSAA = GetSSAAFactor();
             EnqueueReadback(
-                [W, H, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
+                [W, H, SSAA, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
                 {
                     TArray<FFloat16Color> Data;
-                    Data.SetNumUninitialized(W * H);
-                    const uint8* Src = static_cast<const uint8*>(Mapped);
-                    uint8* Dst = reinterpret_cast<uint8*>(Data.GetData());
-                    const int32 SrcRowBytes = RowPitchInPixels * sizeof(FFloat16Color);
-                    const int32 DstRowBytes = W * sizeof(FFloat16Color);
-                    for (int32 Row = 0; Row < H; ++Row)
-                    {
-                        FMemory::Memcpy(Dst + Row * DstRowBytes, Src + Row * SrcRowBytes, DstRowBytes);
-                    }
+                    UCameraBaseComponent::CopyOrDownsampleFloat16Linear(Mapped, RowPitchInPixels, W, H, SSAA, Data);
                     Callback(Data);
                 });
         });

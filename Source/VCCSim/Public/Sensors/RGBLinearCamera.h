@@ -54,6 +54,7 @@ public:
     void AsyncGetRGBLinearImageData(TFunction<void(const TArray<FFloat16Color>&)> Callback);
 
     virtual ESensorType GetSensorType() const override { return ESensorType::RGBLinearCamera; }
+    virtual bool SupportsSSAA() const override { return true; }
 
 protected:
     virtual void InitializeRenderTargets() override;
