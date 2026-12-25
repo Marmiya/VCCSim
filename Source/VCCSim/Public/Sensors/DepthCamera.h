@@ -89,65 +89,7 @@ protected:
     virtual void InitializeRenderTargets() override;
     virtual void SetCaptureComponent() const override;
 
-    void ProcessDepthTexture(TFunction<void()> OnComplete);
-    void ProcessDepthTextureParam(TFunction<void(const TArray<float>&)> OnComplete);
-
 private:
     TArray<float> DepthData;
     TArray<FDCPoint> PointCloudData;
-
-    template<typename CallbackType>
-    void ProcessDepthTextureTemplate(CallbackType&& Callback);
 };
-
-template<typename CallbackType>
-void UDepthCameraComponent::ProcessDepthTextureTemplate(CallbackType&& Callback)
-{
-    if (!RenderTarget) { UE_LOG(LogTemp, Error, TEXT("DepthRenderTarget is null!")); return; }
-
-    if (DepthData.Num() != Width * Height)
-    {
-        DepthData.SetNumUninitialized(Width * Height);
-    }
-
-    auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
-
-    UTextureRenderTarget2D* RT = RenderTarget;
-
-    ENQUEUE_RENDER_COMMAND(ReadDepthSurfaceCommand)(
-        [RT, DataPtr = &DepthData, CaptureWidth = Width, CaptureHeight = Height,
-         SharedCallback](FRHICommandListImmediate& RHICmdList)
-        {
-            if (!RT) return;
-
-            FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
-            if (!RTRes) return;
-
-            FRHITexture* TextureRHI = RTRes->GetRenderTargetTexture();
-            if (!TextureRHI) return;
-
-            FRHIGPUTextureReadback Readback(TEXT("DepthCameraReadback"));
-            Readback.EnqueueCopy(RHICmdList, TextureRHI);
-            RHICmdList.BlockUntilGPUIdle();
-
-            int32 RowPitchInPixels = CaptureWidth;
-            const void* MappedData = Readback.Lock(RowPitchInPixels);
-            if (MappedData)
-            {
-                const float* Src = static_cast<const float*>(MappedData);
-                float* Dst = DataPtr->GetData();
-                for (int32 Row = 0; Row < CaptureHeight; ++Row)
-                {
-                    FMemory::Memcpy(Dst + Row * CaptureWidth,
-                        Src + Row * RowPitchInPixels, CaptureWidth * sizeof(float));
-                }
-                Readback.Unlock();
-            }
-
-            if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
-            { (*SharedCallback)(); }
-            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<float>&>)
-            { (*SharedCallback)(*DataPtr); }
-        }
-    );
-}

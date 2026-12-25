@@ -65,37 +65,49 @@ void URGBLinearCameraComponent::InitializeRenderTargets()
 {
     const FIntPoint RTSize = GetRenderTargetSize();
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
     RenderTarget->RenderTargetFormat = RTF_RGBA16f;
     RenderTarget->bForceLinearGamma = true;
     RenderTarget->SRGB = false;
-    RenderTarget->UpdateResource();
+    RenderTarget->bAutoGenerateMips = false;
+    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
 }
 
 void URGBLinearCameraComponent::AsyncGetRGBLinearImageData(
     TFunction<void(const TArray<FFloat16Color>&)> Callback)
 {
-    AsyncTask(ENamedThreads::GameThread,
-        [this, Callback = MoveTemp(Callback)]() mutable {
-            if (!CheckComponentAndRenderTarget())
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<FFloat16Color>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](URGBLinearCameraComponent* Self)
+        {
+            if (!Self->CheckComponentAndRenderTarget())
             {
                 UE_LOG(LogRGBLinearCamera, Warning,
                     TEXT("Component or RenderTarget not valid! Try to initialize them."));
-                InitializeRenderTargets();
-                SetCaptureComponent();
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
             }
 
-        CaptureComponent->CaptureScene();
-
-        const int32 W = Width;
-        const int32 H = Height;
-        const int32 SSAA = GetSSAAFactor();
-        EnqueueReadback(
-            [W, H, SSAA, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
+            if (!Self->CaptureComponent)
             {
-                TArray<FFloat16Color> Data;
-                UCameraBaseComponent::CopyOrDownsampleFloat16Linear(Mapped, RowPitchInPixels, W, H, SSAA, Data);
-                Callback(Data);
-            });
-    });
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
+                return;
+            }
+
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            const int32 SSAA = Self->GetSSAAFactor();
+            Self->EnqueueReadback(
+                [W, H, SSAA, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<FFloat16Color> Data;
+                    UCameraBaseComponent::CopyOrDownsampleFloat16Linear(Mapped, RowPitchInPixels, W, H, SSAA, Data);
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
+                });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
+        });
 }

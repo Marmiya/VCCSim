@@ -26,11 +26,6 @@
 
 class AFlashPawn;
 class AVCCSimLookAtPath;
-class URGBDCameraComponent;
-class USegCameraComponent;
-class UNormalCameraComponent;
-class UBaseColorCameraComponent;
-class UMaterialPropertiesCameraComponent;
 
 /** One entry of the shared target actor list; disabled entries stay in the list but are skipped by tasks. */
 struct FVCCSimTargetActorItem
@@ -65,9 +60,14 @@ public:
     /** Handle actor selection from viewport */
     void HandleActorSelection(AActor* Actor);
 
+    /** Reset transient actor pointers / hidden lists and re-auto-select after level switch */
+    void OnMapChanged();
+
     // UI state access for persistence
-    bool IsFlashPawnSectionExpanded() const { return bFlashPawnSectionExpanded; }
-    void SetFlashPawnSectionExpanded(bool bExpanded) { bFlashPawnSectionExpanded = bExpanded; }
+    bool IsGroundActorSectionExpanded() const { return bGroundActorSectionExpanded; }
+    void SetGroundActorSectionExpanded(bool bExpanded) { bGroundActorSectionExpanded = bExpanded; }
+    bool IsLookAtSectionExpanded() const { return bLookAtSectionExpanded; }
+    void SetLookAtSectionExpanded(bool bExpanded) { bLookAtSectionExpanded = bExpanded; }
     
     /** Auto-select first available FlashPawn in the scene */
     void AutoSelectFlashPawn();
@@ -236,7 +236,6 @@ private:
     void ApplyCameraResolution(int32 NewWidth, int32 NewHeight);
 
     /** Toggle 2x2 SSAA on all SSAA-capable cameras of the selected FlashPawn. */
-    void OnCameraSSAACheckboxChanged(ECheckBoxState NewState);
     void ApplyCameraSSAA(bool bEnable);
 
     /** Handle camera checkbox changes */
@@ -266,15 +265,7 @@ private:
     // UI ELEMENTS
     // ============================================================================
     
-    // FlashPawn Selection UI
-    TSharedPtr<STextBlock> SelectedFlashPawnText;
-    TSharedPtr<SCheckBox> SelectFlashPawnToggle;
-
-    // LookAtPath Selection UI
-    TSharedPtr<STextBlock> SelectedLookAtText;
-    TSharedPtr<SCheckBox> SelectLookAtToggle;
-
-    // Shared target actor list UI
+    /** Shared target actor list UI */
     TSharedPtr<SListView<TSharedPtr<FVCCSimTargetActorItem>>> TargetActorListView;
     TArray<TSharedPtr<FVCCSimTargetActorItem>> TargetActorItems;
 
@@ -330,9 +321,6 @@ private:
 
     /** Whether 2x2 SSAA is enabled on SSAA-capable cameras of the selected FlashPawn. */
     bool bUseCameraSSAA = true;
-
-    /** UI section expansion state */
-    bool bFlashPawnSectionExpanded = false;
 
     /** Coordinate bounding box (UE world cm) used by bounds-based target selection. */
     FVector BoundsMin = FVector(-100000.0);

@@ -42,15 +42,22 @@ public:
     /** Load panel states and configurations from JSON */
     bool LoadPanelConfiguration();
 
+    /** Serialize a JSON object and write it atomically (temp file + replace move) to FilePath. */
+    static bool WriteJsonObjectAtomically(const TSharedRef<class FJsonObject>& Root, const FString& FilePath);
+
     // ============================================================================
     // PANEL STATE ACCESS
     // ============================================================================
 
-    // UI section expanded states
+    // UI navigation & collapsible card expanded states
     struct FPanelStates
     {
-        bool bFlashPawnSectionExpanded = false;
-        bool bPathImageCaptureSectionExpanded = false;
+        int32 ActiveTabIndex = 0;
+        bool bGroundActorSectionExpanded = false;
+        bool bLookAtSectionExpanded = false;
+        bool bPathGenSectionExpanded = true;
+        bool bPosePreviewSectionExpanded = true;
+        bool bLightingScheduleExpanded = false;
         bool bSceneAnalysisSectionExpanded = false;
         bool bPointCloudSectionExpanded = false;
     };
@@ -125,19 +132,6 @@ public:
     const FPathImageCaptureConfig& GetPathImageCaptureConfig() const { return PathImageCaptureConfig; }
     void SetPathImageCaptureConfig(const FPathImageCaptureConfig& InConfig) { PathImageCaptureConfig = InConfig; }
 
-    // Individual state setters
-    void SetFlashPawnSectionExpanded(bool bExpanded) { PanelStates.bFlashPawnSectionExpanded = bExpanded; }
-    void SetPathImageCaptureSectionExpanded(bool bExpanded) { PanelStates.bPathImageCaptureSectionExpanded = bExpanded; }
-    void SetSceneAnalysisSectionExpanded(bool bExpanded) { PanelStates.bSceneAnalysisSectionExpanded = bExpanded; }
-    void SetPointCloudSectionExpanded(bool bExpanded) { PanelStates.bPointCloudSectionExpanded = bExpanded; }
-
-    // ============================================================================
-    // EVENTS AND CALLBACKS
-    // ============================================================================
-
-    DECLARE_MULTICAST_DELEGATE_OneParam(FOnConfigLoaded, const FVCCSimConfigManager&);
-    FOnConfigLoaded OnConfigLoaded;
-
 public:
     ~FVCCSimConfigManager() = default;
 
@@ -160,6 +154,7 @@ private:
     // INTERNAL JSON OPERATIONS
     // ============================================================================
 
+    TSharedPtr<class FJsonObject> BuildContentJson() const;
     void SaveToJsonFile();
     bool LoadFromJsonFile();
     FString GetConfigFilePath() const;

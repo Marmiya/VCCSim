@@ -16,6 +16,7 @@
 */
 
 #include "Utils/CaptureReuseManifest.h"
+#include "Utils/VCCSimConfigManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
@@ -121,23 +122,7 @@ bool FCaptureReuseManifest::Save() const
         Captures->SetObjectField(Pair.Key, Obj);
     }
     Root->SetObjectField(TEXT("captures"), Captures);
-
-    FString JsonStr;
-    TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&JsonStr);
-    if (!FJsonSerializer::Serialize(Root, Writer))
-    {
-        return false;
-    }
-
-    const FString FinalPath = CapturesRoot / ManifestFileName;
-    const FString TempPath = FinalPath + TEXT(".tmp");
-    if (!FFileHelper::SaveStringToFile(JsonStr, *TempPath))
-    {
-        return false;
-    }
-    IFileManager& FM = IFileManager::Get();
-    FM.Delete(*FinalPath, false, true, true);
-    return FM.Move(*FinalPath, *TempPath, true);
+    return FVCCSimConfigManager::WriteJsonObjectAtomically(Root, CapturesRoot / ManifestFileName);
 }
 
 FString FCaptureReuseManifest::FindViewGtOwner(const FString& PoseKey, const FString& SceneKey) const
@@ -170,7 +155,7 @@ FString FCaptureReuseManifest::FindGtMaterialsOwner(const FString& GtMaterialsKe
         const FCaptureReuseEntry& E = Pair.Value;
         if (E.GtMaterialsOwner.IsEmpty()
             && E.GtMaterialsKey == GtMaterialsKey
-            && IFileManager::Get().DirectoryExists(*(CapturesRoot / Pair.Key / TEXT("gt_materials"))))
+            && IFileManager::Get().FileSize(*(CapturesRoot / Pair.Key / TEXT("gt_materials") / TEXT("manifest.json"))) > 0)
         {
             return Pair.Key;
         }

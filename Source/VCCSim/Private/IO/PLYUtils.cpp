@@ -131,13 +131,43 @@ FPLYLoader::FPLYLoadResult FPLYLoader::LoadPLYFile(const FString& FilePath,
     }
     else
     {
-        // Calculate header size in bytes for binary files
-        FString HeaderText;
-        for (int32 i = 0; i <= HeaderEndIndex; ++i)
+        // Locate exact byte offset of binary payload directly in raw file bytes so CRLF (\r\n)
+        // vs LF (\n) line endings never shift the header size by 1 byte per header line.
+        int32 HeaderSize = -1;
+        TArray<uint8> RawBytes;
+        if (FFileHelper::LoadFileToArray(RawBytes, *FilePath))
         {
-            HeaderText += FileLines[i] + TEXT("\n");
+            static const char EndToken[] = "end_header";
+            constexpr int32 TokenLen = 10;
+            const int32 SearchLimit = FMath::Min(RawBytes.Num(), 65536);
+            for (int32 idx = 0; idx + TokenLen <= SearchLimit; ++idx)
+            {
+                if (FMemory::Memcmp(RawBytes.GetData() + idx, EndToken, TokenLen) == 0)
+                {
+                    int32 Pos = idx + TokenLen;
+                    while (Pos < RawBytes.Num() && (RawBytes[Pos] == ' ' || RawBytes[Pos] == '\t'))
+                    {
+                        ++Pos;
+                    }
+                    if (Pos < RawBytes.Num() && RawBytes[Pos] == '\r')
+                    {
+                        ++Pos;
+                    }
+                    if (Pos < RawBytes.Num() && RawBytes[Pos] == '\n')
+                    {
+                        HeaderSize = Pos + 1;
+                        break;
+                    }
+                }
+            }
         }
-        int32 HeaderSize = FTCHARToUTF8(HeaderText.GetCharArray().GetData()).Length();
+
+        if (HeaderSize <= 0)
+        {
+            Result.ErrorMessage = TEXT("Failed to determine binary PLY header byte offset");
+            UE_LOG(LogPLYUtils, Error, TEXT("%s"), *Result.ErrorMessage);
+            return Result;
+        }
         
         bLoadSuccess = LoadBinaryPLY(FilePath, HeaderSize, VertexCount, Properties, Format,
                                     DefaultColor, Result.Points, Result.bHasColors,
@@ -584,174 +614,4 @@ int32 FPLYLoader::ReadInt(const uint8* Data, bool bLittleEndian)
 {
     uint32 UIntValue = ReadUInt(Data, bLittleEndian);
     return *reinterpret_cast<const int32*>(&UIntValue);
-}
-
-// ============================================================================
-// FPLYWriter Implementation
-// ============================================================================
-
-bool FPLYWriter::WritePointCloudToPLY(
-    const FPointCloudData& PointCloudData,
-    const FString& OutputFilePath,
-    const FPLYWriteConfig& Config)
-{
-    if (PointCloudData.GetPointCount() == 0)
-    {
-        UE_LOG(LogPLYUtils, Error, TEXT("FPLYWriter: No points to write to PLY file"));
-        return false;
-    }
-    
-    // Determine what data we have
-    bool bHasColors = PointCloudData.Points.Num() > 0 && Config.bIncludeColors;
-    bool bHasNormals = PointCloudData.HasNormals() && Config.bIncludeNormals;
-    
-    // Generate header
-    FString PlyContent = GeneratePLYHeader(
-        PointCloudData.GetPointCount(),
-        bHasColors,
-        bHasNormals,
-        Config.bBinaryFormat
-    );
-    
-    // Write vertex data
-    for (const FRatPoint& Point : PointCloudData.Points)
-    {
-        const FLinearColor* Color = bHasColors ? &Point.Color : nullptr;
-        const FVector* Normal = (bHasNormals && Point.bHasNormal) ? &Point.Normal : nullptr;
-        
-        PlyContent += FormatVertexLine(Point.Position, Color, Normal);
-    }
-    
-    // Save to file
-    bool bSuccess = FFileHelper::SaveStringToFile(PlyContent, *OutputFilePath);
-    if (bSuccess)
-    {
-        UE_LOG(LogPLYUtils, Log, TEXT("FPLYWriter: Successfully wrote %d points to %s"), 
-            PointCloudData.GetPointCount(), *OutputFilePath);
-    }
-    else
-    {
-        UE_LOG(LogPLYUtils, Error, TEXT("FPLYWriter: Failed to write PLY "
-                                    "file: %s"), *OutputFilePath);
-    }
-    
-    return bSuccess;
-}
-
-bool FPLYWriter::WritePointArrayToPLY(
-    const TArray<FVector>& Points,
-    const TArray<FLinearColor>& Colors,
-    const TArray<FVector>& Normals,
-    const FString& OutputFilePath,
-    const FPLYWriteConfig& Config)
-{
-    if (Points.Num() == 0)
-    {
-        UE_LOG(LogPLYUtils, Error, TEXT("FPLYWriter: No points to write to PLY file"));
-        return false;
-    }
-    
-    // Determine what data we have
-    bool bHasColors = Colors.Num() == Points.Num() && Config.bIncludeColors;
-    bool bHasNormals = Normals.Num() == Points.Num() && Config.bIncludeNormals;
-    
-    // Generate header
-    FString PlyContent = GeneratePLYHeader(
-        Points.Num(),
-        bHasColors,
-        bHasNormals,
-        Config.bBinaryFormat
-    );
-    
-    // Write vertex data
-    for (int32 i = 0; i < Points.Num(); ++i)
-    {
-        const FLinearColor* Color = bHasColors ? &Colors[i] : nullptr;
-        const FVector* Normal = bHasNormals ? &Normals[i] : nullptr;
-        
-        PlyContent += FormatVertexLine(Points[i], Color, Normal);
-    }
-    
-    // Save to file
-    bool bSuccess = FFileHelper::SaveStringToFile(PlyContent, *OutputFilePath);
-    if (bSuccess)
-    {
-        UE_LOG(LogPLYUtils, Log, TEXT("FPLYWriter: Successfully wrote %d points to %s"), 
-            Points.Num(), *OutputFilePath);
-    }
-    else
-    {
-        UE_LOG(LogPLYUtils, Error, TEXT("FPLYWriter: Failed to "
-                                    "write PLY file: %s"), *OutputFilePath);
-    }
-    
-    return bSuccess;
-}
-
-FString FPLYWriter::GeneratePLYHeader(
-    int32 VertexCount,
-    bool bHasColors,
-    bool bHasNormals,
-    bool bBinaryFormat)
-{
-    FString Header;
-    
-    Header += TEXT("ply\n");
-    Header += bBinaryFormat ? TEXT("format binary_little_endian 1.0\n") : TEXT("format ascii 1.0\n");
-    Header += FString::Printf(TEXT("element vertex %d\n"), VertexCount);
-    
-    // Position properties (always present)
-    Header += TEXT("property float x\n");
-    Header += TEXT("property float y\n");
-    Header += TEXT("property float z\n");
-    
-    // Normal properties
-    if (bHasNormals)
-    {
-        Header += TEXT("property float nx\n");
-        Header += TEXT("property float ny\n");
-        Header += TEXT("property float nz\n");
-    }
-    
-    // Color properties
-    if (bHasColors)
-    {
-        Header += TEXT("property uchar red\n");
-        Header += TEXT("property uchar green\n");
-        Header += TEXT("property uchar blue\n");
-    }
-    
-    Header += TEXT("end_header\n");
-    
-    return Header;
-}
-
-FString FPLYWriter::FormatVertexLine(
-    const FVector& Position,
-    const FLinearColor* Color,
-    const FVector* Normal)
-{
-    // Start with position
-    FString Line = FString::Printf(TEXT("%.6f %.6f %.6f"), 
-        Position.X, Position.Y, Position.Z);
-    
-    // Add normal if present
-    if (Normal)
-    {
-        Line += FString::Printf(TEXT(" %.6f %.6f %.6f"), 
-            Normal->X, Normal->Y, Normal->Z);
-    }
-    
-    // Add color if present
-    if (Color)
-    {
-        Line += FString::Printf(TEXT(" %d %d %d"), 
-            FMath::RoundToInt(Color->R * 255.0f),
-            FMath::RoundToInt(Color->G * 255.0f),
-            FMath::RoundToInt(Color->B * 255.0f)
-        );
-    }
-    
-    Line += TEXT("\n");
-    return Line;
 }

@@ -21,9 +21,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogPointCloudManager, Log, All);
 #include "Engine/World.h"
 #include "Engine/Engine.h"
 #include "EngineUtils.h"
+#include "Editor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
-#include "ProceduralMeshComponent.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "DataStructures/PointCloudRenderer.h"
@@ -40,11 +40,8 @@ FPointCloudManager::~FPointCloudManager()
 
 bool FPointCloudManager::LoadFromFile(const FString& FilePath)
 {
-    PointCloudData.Empty();
-    bPointCloudLoaded = false;
-    bPointCloudHasColors = false;
-    bPointCloudHasNormals = false;
-    PointCloudCount = 0;
+    ClearVisualization();
+    ClearData();
 
     FPLYLoader::FPLYLoadResult LoadResult = FPLYLoader::LoadPLYFile(FilePath, FLinearColor::White);
 
@@ -58,16 +55,16 @@ bool FPointCloudManager::LoadFromFile(const FString& FilePath)
         const int32 MaxPointsLimit = 100000;
         if (PointCloudCount > MaxPointsLimit)
         {
-            UE_LOG(LogPointCloudManager, Warning, TEXT("Point cloud has %d points, exceeding limit of %d. Downsampling..."),
+            UE_LOG(LogPointCloudManager, Warning, TEXT("Point cloud has %d points, exceeding limit of %d. Uniformly downsampling..."),
                    PointCloudCount, MaxPointsLimit);
 
             TArray<FRatPoint> DownsampledPoints;
-            const int32 Step = FMath::Max(1, PointCloudCount / MaxPointsLimit);
-
             DownsampledPoints.Reserve(MaxPointsLimit);
-            for (int32 i = 0; i < PointCloudData.Num() && DownsampledPoints.Num() < MaxPointsLimit; i += Step)
+            const double Stride = static_cast<double>(PointCloudData.Num()) / static_cast<double>(MaxPointsLimit);
+            for (int32 i = 0; i < MaxPointsLimit; ++i)
             {
-                DownsampledPoints.Add(PointCloudData[i]);
+                const int32 SrcIdx = FMath::Min(static_cast<int32>(i * Stride), PointCloudData.Num() - 1);
+                DownsampledPoints.Add(PointCloudData[SrcIdx]);
             }
 
             PointCloudData = MoveTemp(DownsampledPoints);
@@ -104,7 +101,7 @@ void FPointCloudManager::ShowVisualization(UWorld* World, bool bWithColors, bool
 
 void FPointCloudManager::UpdateNormalVisibility(bool bShow)
 {
-    if (!bPointCloudVisualized)
+    if (!IsVisualized())
     {
         return;
     }
@@ -134,13 +131,6 @@ void FPointCloudManager::ClearVisualization()
     {
         ParticlePointCloudRenderer->ClearPointCloud();
         ParticlePointCloudRenderer.Reset();
-        bHadAnythingToClear = true;
-    }
-
-    if (PointCloudInstancedComponent.IsValid())
-    {
-        PointCloudInstancedComponent->ClearInstances();
-        PointCloudInstancedComponent.Reset();
         bHadAnythingToClear = true;
     }
 
@@ -199,20 +189,13 @@ void FPointCloudManager::CreateColoredPointCloudVisualization(UWorld* World, boo
 
     ClearVisualization();
 
-    for (TActorIterator<AActor> ActorIterator(World); ActorIterator; ++ActorIterator)
-    {
-        AActor* Actor = *ActorIterator;
-        if (Actor && Actor->GetActorLabel() == TEXT("VCCSim_PointCloud"))
-        {
-            UE_LOG(LogPointCloudManager, Warning, TEXT("Found existing VCCSim_PointCloud actor, removing it: %s"), *Actor->GetName());
-            Actor->Destroy();
-        }
-    }
-
     FPointCloudData PointCloudDataStruct;
     PointCloudDataStruct.Points = PointCloudData;
 
-    AActor* NewActor = World->SpawnActor<AActor>();
+    FActorSpawnParameters SpawnParams;
+    SpawnParams.ObjectFlags = RF_Transient;
+    SpawnParams.bNoFail = true;
+    AActor* NewActor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, SpawnParams);
     if (NewActor)
     {
         NewActor->SetActorLabel(TEXT("VCCSim_PointCloud"));
@@ -312,72 +295,4 @@ void FPointCloudManager::CreateNormalVisualization(AActor* Owner)
     }
 
     NormISM->SetVisibility(true);
-}
-
-void FPointCloudManager::SetupPointCloudMaterial(UInstancedStaticMeshComponent* MeshComponent)
-{
-    if (!MeshComponent)
-    {
-        return;
-    }
-
-    UMaterialInterface* Material = LoadPointCloudMaterial();
-    if (Material)
-    {
-        MeshComponent->SetMaterial(0, Material);
-        UE_LOG(LogPointCloudManager, Log, TEXT("Applied point cloud material"));
-    }
-    else
-    {
-        CreateSimplePointCloudMaterial(MeshComponent);
-    }
-}
-
-UMaterialInterface* FPointCloudManager::LoadPointCloudMaterial()
-{
-    UMaterialInterface* CustomMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/VCCSim/Materials/M_Point_Color"));
-    if (CustomMaterial)
-    {
-        return CustomMaterial;
-    }
-    return LoadObject<UMaterialInterface>(nullptr, TEXT("/VCCSim/Materials/M_PointCloud"));
-}
-
-void FPointCloudManager::CreateSimplePointCloudMaterial(UInstancedStaticMeshComponent* MeshComponent)
-{
-    UMaterialInterface* BaseMaterial = LoadObject<UMaterialInterface>(
-        nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial"));
-
-    if (BaseMaterial && MeshComponent)
-    {
-        UMaterialInstanceDynamic* DynamicMaterial = UMaterialInstanceDynamic::Create(BaseMaterial, MeshComponent);
-        if (DynamicMaterial)
-        {
-            DynamicMaterial->SetVectorParameterValue(TEXT("Color"), FLinearColor(1.0f, 0.5f, 0.0f, 1.0f));
-            MeshComponent->SetMaterial(0, DynamicMaterial);
-            UE_LOG(LogPointCloudManager, Log, TEXT("Created simple point cloud material"));
-        }
-    }
-}
-
-void FPointCloudManager::CreateBasicPointCloudMaterial(UProceduralMeshComponent* MeshComponent)
-{
-    if (!MeshComponent)
-    {
-        return;
-    }
-
-    UMaterialInterface* BaseMaterial = LoadObject<UMaterialInterface>(
-        nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial"));
-
-    if (BaseMaterial)
-    {
-        UMaterialInstanceDynamic* DynamicMaterial = UMaterialInstanceDynamic::Create(BaseMaterial, MeshComponent);
-        if (DynamicMaterial)
-        {
-            DynamicMaterial->SetVectorParameterValue(TEXT("Color"), FLinearColor(1.0f, 0.5f, 0.0f, 1.0f));
-            MeshComponent->SetMaterial(0, DynamicMaterial);
-            UE_LOG(LogPointCloudManager, Log, TEXT("Applied basic point cloud material to procedural mesh"));
-        }
-    }
 }

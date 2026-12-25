@@ -21,9 +21,7 @@
 #include "DataStructures/RPointCloud.h"
 
 class UInstancedStaticMeshComponent;
-class UProceduralMeshComponent;
 class UPointCloudRenderer;
-class UMaterialInterface;
 
 class VCCSIMEDITOR_API FPointCloudManager
 {
@@ -39,7 +37,7 @@ public:
     void ClearData();
 
     bool IsLoaded() const { return bPointCloudLoaded; }
-    bool IsVisualized() const { return bPointCloudVisualized; }
+    bool IsVisualized() const { return bPointCloudVisualized && PointCloudActor.IsValid(); }
     bool HasColors() const { return bPointCloudHasColors; }
     bool HasNormals() const { return bPointCloudHasNormals; }
     int32 GetPointCount() const { return PointCloudCount; }
@@ -49,14 +47,9 @@ public:
 private:
     void CreateColoredPointCloudVisualization(UWorld* World, bool bWithColors, bool bWithNormals);
     void CreateNormalVisualization(AActor* Owner);
-    void SetupPointCloudMaterial(UInstancedStaticMeshComponent* MeshComponent);
-    UMaterialInterface* LoadPointCloudMaterial();
-    void CreateSimplePointCloudMaterial(UInstancedStaticMeshComponent* MeshComponent);
-    void CreateBasicPointCloudMaterial(UProceduralMeshComponent* MeshComponent);
 
     TArray<FRatPoint> PointCloudData;
     TWeakObjectPtr<AActor> PointCloudActor;
-    TWeakObjectPtr<UInstancedStaticMeshComponent> PointCloudInstancedComponent;
     TWeakObjectPtr<UInstancedStaticMeshComponent> NormalLinesInstancedComponent;
     TWeakObjectPtr<UPointCloudRenderer> ParticlePointCloudRenderer;
 

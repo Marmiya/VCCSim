@@ -17,9 +17,8 @@
 
 #include "VCCSimEditor.h"
 #include "Editor/VCCSimPanel.h"
+#include "Utils/VCCSimConfigManager.h"
 #include "Modules/ModuleManager.h"
-#include "WorkspaceMenuStructure.h"
-#include "WorkspaceMenuStructureModule.h"
 #include "ToolMenus.h"
 #include "Framework/Docking/TabManager.h"
 #include "LevelEditor.h"
@@ -48,6 +47,9 @@ void FVCCSimEditorModule::ShutdownModule()
     
     // Unregister tab spawner
     UnregisterTabSpawner();
+
+    // Release centralized panel configuration singleton
+    FVCCSimConfigManager::Shutdown();
 }
 
 void FVCCSimEditorModule::RegisterTabSpawner()
@@ -107,7 +109,8 @@ void FVCCSimEditorModule::UnregisterTabSpawner()
 
 void FVCCSimEditorModule::RegisterMenuExtensions()
 {
-    // Register VCCSim panel in the Level Editor Window menu
+    // Register VCCSim panel in the Level Editor Window menu under this module as owner
+    FToolMenuOwnerScoped OwnerScoped(this);
     UToolMenus* ToolMenus = UToolMenus::Get();
     if (ToolMenus)
     {
@@ -136,12 +139,7 @@ void FVCCSimEditorModule::RegisterMenuExtensions()
 
 void FVCCSimEditorModule::UnregisterMenuExtensions()
 {
-    // Clean up menu extensions
-    UToolMenus* ToolMenus = UToolMenus::Get();
-    if (ToolMenus)
-    {
-        ToolMenus->RemoveMenu("VCCSimPanel");
-    }
+    UToolMenus::UnregisterOwner(this);
 }
 
 #undef LOCTEXT_NAMESPACE

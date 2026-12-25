@@ -42,15 +42,45 @@ public:
 };
 
 template <typename RequestType, typename ResponseType,
-          typename ServiceType, typename ComponentType>
-class AsyncCallTemplate : public AsyncCall
+          typename ServiceType, bool bAutoFinish>
+class AsyncCallBase : public AsyncCall
 {
 public:
-    AsyncCallTemplate(ServiceType* Service,
-        grpc::ServerCompletionQueue* CompletionQueue, ComponentType* Component);
+    AsyncCallBase(ServiceType* InService, grpc::ServerCompletionQueue* InCompletionQueue)
+        : Responder(&Context)
+        , Status(CREATE)
+        , Service(InService)
+        , CompletionQueue(InCompletionQueue)
+    {}
 
-    virtual void Proceed(bool OK) override final;
-    virtual void Shutdown() override final;
+    virtual void Proceed(bool OK) override final
+    {
+        if (Status == CREATE)
+        {
+            Status = PROCESS;
+            InitializeRequest();
+        }
+        else if (Status == PROCESS)
+        {
+            PrepareNextCall();
+            ProcessRequest();
+            if constexpr (bAutoFinish)
+            {
+                Status = FINISH;
+                Responder.Finish(Response, grpc::Status::OK, this);
+            }
+        }
+        else
+        {
+            delete this;
+        }
+    }
+
+    virtual void Shutdown() override final
+    {
+        Status = FINISH;
+        delete this;
+    }
 
 protected:
     virtual void PrepareNextCall() = 0;
@@ -61,73 +91,59 @@ protected:
     RequestType Request;
     ResponseType Response;
     grpc::ServerAsyncResponseWriter<ResponseType> Responder;
-    
+
     enum CallStatus { CREATE, PROCESS, FINISH };
     CallStatus Status;
 
     ServiceType* Service;
     grpc::ServerCompletionQueue* CompletionQueue;
+};
+
+template <typename RequestType, typename ResponseType,
+          typename ServiceType, typename ComponentType>
+class AsyncCallTemplate : public AsyncCallBase<RequestType, ResponseType, ServiceType, true>
+{
+public:
+    AsyncCallTemplate(ServiceType* InService,
+        grpc::ServerCompletionQueue* InCompletionQueue, ComponentType* Component)
+        : AsyncCallBase<RequestType, ResponseType, ServiceType, true>(InService, InCompletionQueue)
+        , component_(Component)
+    {}
+
+protected:
     ComponentType* component_;
 };
 
 template <typename RequestType, typename ResponseType,
           typename ServiceType, typename RobotComponentMap>
-class AsyncCallTemplateM : public AsyncCall
+class AsyncCallTemplateM : public AsyncCallBase<RequestType, ResponseType, ServiceType, true>
 {
 public:
-    AsyncCallTemplateM(ServiceType* Service,
-        grpc::ServerCompletionQueue* CompletionQueue, const RobotComponentMap& RCMap);
-
-    virtual void Proceed(bool OK) override final;
-    virtual void Shutdown() override final;
+    AsyncCallTemplateM(ServiceType* InService,
+        grpc::ServerCompletionQueue* InCompletionQueue, const RobotComponentMap& RCMap)
+        : AsyncCallBase<RequestType, ResponseType, ServiceType, true>(InService, InCompletionQueue)
+        , RCMap_(RCMap)
+    {}
 
 protected:
-    virtual void PrepareNextCall() = 0;
-    virtual void InitializeRequest() = 0;
-    virtual void ProcessRequest() = 0;
-
-    grpc::ServerContext Context;
-    RequestType Request;
-    ResponseType Response;
-    grpc::ServerAsyncResponseWriter<ResponseType> Responder;
-    
-    enum CallStatus { CREATE, PROCESS, FINISH };
-    CallStatus Status;
-
-    ServiceType* Service;
-    grpc::ServerCompletionQueue* CompletionQueue;
     RobotComponentMap RCMap_;
 };
 
-// Image calls need to wait for the image to be captured
-// So we need to let the async call to finish processing
+// Image calls finish asynchronously once the capture callback fires
 template <typename RequestType, typename ResponseType,
           typename ServiceType, typename RobotComponentMap>
-class AsyncCallTemplateImage : public AsyncCall
+class AsyncCallTemplateImage : public AsyncCallBase<RequestType, ResponseType, ServiceType, false>
 {
 public:
-    AsyncCallTemplateImage(ServiceType* Service,
-        grpc::ServerCompletionQueue* CompletionQueue, const RobotComponentMap& RCMap,
-        ARecorder* InRecorder);
-
-    virtual void Proceed(bool OK) override final;
-    virtual void Shutdown() override final;
+    AsyncCallTemplateImage(ServiceType* InService,
+        grpc::ServerCompletionQueue* InCompletionQueue, const RobotComponentMap& RCMap,
+        ARecorder* InRecorder)
+        : AsyncCallBase<RequestType, ResponseType, ServiceType, false>(InService, InCompletionQueue)
+        , RCMap_(RCMap)
+        , Recorder_(InRecorder)
+    {}
 
 protected:
-    virtual void PrepareNextCall() = 0;
-    virtual void InitializeRequest() = 0;
-    virtual void ProcessRequest() = 0;
-
-    grpc::ServerContext Context;
-    RequestType Request;
-    ResponseType Response;
-    grpc::ServerAsyncResponseWriter<ResponseType> Responder;
-
-    enum CallStatus { CREATE, PROCESS, FINISH };
-    CallStatus Status;
-
-    ServiceType* Service;
-    grpc::ServerCompletionQueue* CompletionQueue;
     RobotComponentMap RCMap_;
     ARecorder* Recorder_;
 };
@@ -504,118 +520,3 @@ protected:
     virtual void InitializeRequest() override final;
     virtual void ProcessRequest() override final;
 };
-
-
-/* --------------------------Template implementation----------------------- */
-
-
-template <typename RequestType, typename ResponseType,
-          typename ServiceType, typename ComponentType>
-AsyncCallTemplate<RequestType, ResponseType,
-    ServiceType, ComponentType>::AsyncCallTemplate(
-    ServiceType* Service, grpc::ServerCompletionQueue* CompletionQueue, ComponentType* Component)
-    : Responder(&Context), Status(CREATE), Service(Service),
-      CompletionQueue(CompletionQueue), component_(Component) {}
-
-template <typename RequestType, typename ResponseType,
-          typename ServiceType, typename ComponentType>
-void AsyncCallTemplate<RequestType, ResponseType, ServiceType,
-    ComponentType>::Proceed(bool OK)
-{
-    if (Status == CREATE) {
-        Status = PROCESS;
-        InitializeRequest();
-    }
-    else if (Status == PROCESS) {
-        PrepareNextCall();
-        ProcessRequest();
-
-        Status = FINISH;
-        Responder.Finish(Response, grpc::Status::OK, this);
-    }
-    else {
-        delete this;
-    }
-}
-
-template <typename RequestType, typename ResponseType,
-          typename ServiceType, typename ComponentType>
-void AsyncCallTemplate<RequestType, ResponseType,
-    ServiceType, ComponentType>::Shutdown()
-{
-    Status = FINISH;
-    delete this;
-}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-AsyncCallTemplateM<RequestType, ResponseType, ServiceType, RobotComponentMap>::
-AsyncCallTemplateM(ServiceType* Service, grpc::ServerCompletionQueue* CompletionQueue,
-    const RobotComponentMap& RCMap)
-    : Responder(&Context), Status(CREATE), Service(Service),
-      CompletionQueue(CompletionQueue), RCMap_(RCMap) {}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-void AsyncCallTemplateM<RequestType, ResponseType, ServiceType,
-RobotComponentMap>::Proceed(bool OK)
-{
-    if (Status == CREATE) {
-        Status = PROCESS;
-        InitializeRequest();
-    }
-    else if (Status == PROCESS) {
-        PrepareNextCall();
-        ProcessRequest();
-
-        Status = FINISH;
-        Responder.Finish(Response, grpc::Status::OK, this);
-    }
-    else {
-        delete this;
-    }
-}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-void AsyncCallTemplateM<RequestType, ResponseType, ServiceType,
-RobotComponentMap>::Shutdown()
-{
-    Status = FINISH;
-    delete this;
-}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-AsyncCallTemplateImage<RequestType, ResponseType, ServiceType, RobotComponentMap>::
-AsyncCallTemplateImage(ServiceType* Service, grpc::ServerCompletionQueue* CompletionQueue,
-    const RobotComponentMap& RCMap, ARecorder* InRecorder)
-    : Responder(&Context), Status(CREATE), Service(Service),
-      CompletionQueue(CompletionQueue), RCMap_(RCMap), Recorder_(InRecorder) {}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-void AsyncCallTemplateImage<RequestType, ResponseType, ServiceType,
-RobotComponentMap>::Proceed(bool OK)
-{
-    if (Status == CREATE) {
-        Status = PROCESS;
-        InitializeRequest();
-    }
-    else if (Status == PROCESS) {
-        PrepareNextCall();
-        ProcessRequest();
-    }
-    else {
-        delete this;
-    }
-}
-
-template <typename RequestType, typename ResponseType, typename ServiceType,
-    typename RobotComponentMap>
-void AsyncCallTemplateImage<RequestType, ResponseType, ServiceType,
-RobotComponentMap>::Shutdown()
-{
-    Status = FINISH;
-    delete this;
-}

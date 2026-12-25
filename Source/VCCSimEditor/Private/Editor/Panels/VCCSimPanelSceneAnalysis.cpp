@@ -12,7 +12,7 @@
 * GNU Affero General Public License for more details.
 *
 * You should have received a copy of the GNU Affero General Public License
-* along with this program.  If not, see <https://www.gnu.org/licenses/>.
+* along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include "Editor/Panels/VCCSimPanelSceneAnalysis.h"
@@ -20,24 +20,14 @@
 #include "Utils/VCCSimUIHelpers.h"
 #include "Simulation/SceneAnalysisManager.h"
 #include "Utils/ConfigParser.h"
+#include "Widgets/Input/SButton.h"
 #include "Engine/World.h"
 #include "Editor.h"
 #include "EngineUtils.h"
 
-FVCCSimPanelSceneAnalysis::FVCCSimPanelSceneAnalysis()
-{
-    SafeDistanceValue = SafeDistance;
-    SafeHeightValue = SafeHeight;
-    LimitedMinXValue = LimitedMinX;
-    LimitedMaxXValue = LimitedMaxX;
-    LimitedMinYValue = LimitedMinY;
-    LimitedMaxYValue = LimitedMaxY;
-    LimitedMinZValue = LimitedMinZ;
-    LimitedMaxZValue = LimitedMaxZ;
-}
-
 FVCCSimPanelSceneAnalysis::~FVCCSimPanelSceneAnalysis()
 {
+    Cleanup();
 }
 
 void FVCCSimPanelSceneAnalysis::Initialize(TSharedPtr<FVCCSimPanelSelection> InSelectionManager)
@@ -48,33 +38,65 @@ void FVCCSimPanelSceneAnalysis::Initialize(TSharedPtr<FVCCSimPanelSelection> InS
 
 void FVCCSimPanelSceneAnalysis::Cleanup()
 {
+    if (SceneAnalysisManager.IsValid())
+    {
+        if (bSafeZoneVisualized) SceneAnalysisManager->InterfaceClearSafeZoneVisualization();
+        if (bCoverageVisualized) SceneAnalysisManager->InterfaceClearCoverageVisualization();
+        if (bComplexityVisualized) SceneAnalysisManager->InterfaceClearComplexityVisualization();
+    }
+    ResetWorkflowState();
+    VisualizeSafeZoneButton.Reset();
+    VisualizeCoverageButton.Reset();
+    VisualizeComplexityButton.Reset();
     SceneAnalysisManager.Reset();
     SelectionManager.Reset();
 }
 
+void FVCCSimPanelSceneAnalysis::OnMapChanged()
+{
+    SceneAnalysisManager.Reset();
+    ResetWorkflowState();
+    InitializeSceneAnalysisManager();
+}
+
+void FVCCSimPanelSceneAnalysis::ResetWorkflowState()
+{
+    bNeedScan = true;
+    bGenSafeZone = true;
+    bSafeZoneVisualized = false;
+    bInitCoverage = true;
+    bGenCoverage = true;
+    bCoverageVisualized = false;
+    bAnalyzeComplexity = true;
+    bComplexityVisualized = false;
+
+    if (VisualizeSafeZoneButton.IsValid())
+        VisualizeSafeZoneButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    if (VisualizeCoverageButton.IsValid())
+        VisualizeCoverageButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    if (VisualizeComplexityButton.IsValid())
+        VisualizeComplexityButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
+}
+
 void FVCCSimPanelSceneAnalysis::InitializeSceneAnalysisManager()
 {
-    if (UWorld* World = GEditor->GetEditorWorldContext().World())
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    if (!World) return;
+
+    for (TActorIterator<ASceneAnalysisManager> It(World); It; ++It)
     {
-        for (TActorIterator<ASceneAnalysisManager> It(World); It; ++It)
+        ASceneAnalysisManager* Candidate = *It;
+        if (Candidate && IsValid(Candidate))
         {
-            SceneAnalysisManager = *It;
-            if (SceneAnalysisManager.IsValid())
-            {
-                SceneAnalysisManager->Initialize(World,
-                    GetVCCSimOutputRoot() / TEXT("VCCSimCaptures"));
-                SceneAnalysisManager->InterfaceInitializeSafeZoneVisualization();
-                SceneAnalysisManager->InterfaceInitializeCoverageVisualization();
-                SceneAnalysisManager->InterfaceInitializeComplexityVisualization();
-                break;
-            }
+            SceneAnalysisManager = Candidate;
+            SceneAnalysisManager->Initialize(World,
+                GetVCCSimOutputRoot() / TEXT("VCCSimCaptures"));
+            SceneAnalysisManager->InterfaceInitializeSafeZoneVisualization();
+            SceneAnalysisManager->InterfaceInitializeCoverageVisualization();
+            SceneAnalysisManager->InterfaceInitializeComplexityVisualization();
             break;
         }
     }
-}
-
-void FVCCSimPanelSceneAnalysis::UpdateVisualization()
-{
 }
 
 void FVCCSimPanelSceneAnalysis::OnUseLimitedToggleChanged(ECheckBoxState NewState)

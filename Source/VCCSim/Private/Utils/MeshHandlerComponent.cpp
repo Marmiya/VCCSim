@@ -16,6 +16,7 @@
 */
 
 #include "Utils/MeshHandlerComponent.h"
+#include "Simulation/MeshManager.h"
 #include "UObject/ConstructorHelpers.h"
 #include "DataStructures/Mesh.h"
 
@@ -140,64 +141,14 @@ void UMeshHandlerComponent::UpdateMeshFromGRPC(
     WriteBuffer.Normals.Empty();
     WriteBuffer.Triangles.Empty();
 
-    // Check minimum size for header
-    if (DataSize < sizeof(FMeshHeader))
-    {
-        UE_LOG(LogMeshHandlerComponent, Error,
-            TEXT("Received mesh data is too small for header"));
-        return;
-    }
-
-    const FMeshHeader* Header = reinterpret_cast<const FMeshHeader*>(MeshData);
-    
-    if (Header->Magic != 0x48534D55)
-    {
-        UE_LOG(LogMeshHandlerComponent, Error, TEXT("Invalid mesh magic number"));
-        return;
-    }
-
-    uint32 ExpectedSize = sizeof(FMeshHeader) + 
-                         Header->VertexCount * sizeof(FCompactVertex) +
-                         Header->IndexCount * sizeof(uint32);
-    
-    if (DataSize < ExpectedSize)
-    {
-        UE_LOG(LogMeshHandlerComponent, Error, TEXT("Mesh data size mismatch. "
-                                    "Expected: %d, Got: %d"), ExpectedSize, DataSize);
-        return;
-    }
-
-    // Get pointers to vertex and index data
-    const FCompactVertex* Vertices =
-        reinterpret_cast<const FCompactVertex*>(MeshData + sizeof(FMeshHeader));
-    const uint32* Indices =
-        reinterpret_cast<const uint32*>(MeshData + sizeof(FMeshHeader) + 
-        Header->VertexCount * sizeof(FCompactVertex));
-
-    // Temporary arrays for base mesh
+    // Parse and validate binary mesh via shared UFMeshManager::ProcessMeshData
     TArray<FVector> BaseVertices;
-    TArray<int32> BaseTriangles;
-    BaseVertices.Reserve(Header->VertexCount);
-    BaseTriangles.Reserve(Header->IndexCount);
-
-    for (uint32 i = 0; i < Header->VertexCount; ++i)
-    {
-        BaseVertices.Add(FVector(
-            Vertices[i].X * 100.0f,
-            -Vertices[i].Y * 100.0f,
-            Vertices[i].Z * 100.0f
-        ));
-    }
-
-    for (uint32 i = 0; i < Header->IndexCount; i += 3)
-    {
-        BaseTriangles.Add(Indices[i]);
-        BaseTriangles.Add(Indices[i + 2]);
-        BaseTriangles.Add(Indices[i + 1]);
-    }
-
     TArray<FVector> BaseNormals;
-    CalculateVertexNormals(BaseVertices, BaseTriangles, BaseNormals);
+    TArray<int32> BaseTriangles;
+    if (!UFMeshManager::ProcessMeshData(MeshData, DataSize, BaseVertices, BaseNormals, BaseTriangles))
+    {
+        return;
+    }
 
     // Now create the extruded mesh
     const float ExtrusionDepth = 5.0f;
@@ -319,52 +270,5 @@ void UMeshHandlerComponent::UpdateMeshInternal()
     {
         FScopeLock Lock(&MeshUpdateLock);
         ActiveBuffer.bNeedsUpdate = false;
-    }
-}
-
-void UMeshHandlerComponent::CalculateVertexNormals(
-    const TArray<FVector>& InVertices,
-    const TArray<int32>& InTriangles,
-    TArray<FVector>& OutNormals)
-{
-    const int32 NumVertices = InVertices.Num();
-    OutNormals.Init(FVector::ZeroVector, NumVertices);
-    TArray<int32> NormalCounts;
-    NormalCounts.Init(0, NumVertices);
-
-    // Calculate face normals and accumulate them for vertices
-    for (int32 i = 0; i < InTriangles.Num(); i += 3)
-    {
-        const FVector& V0 = InVertices[InTriangles[i]];
-        const FVector& V1 = InVertices[InTriangles[i + 1]];
-        const FVector& V2 = InVertices[InTriangles[i + 2]];
-
-        // Calculate face normal
-        FVector Normal = FVector::CrossProduct(V1 - V0, V2 - V0);
-        Normal.Normalize();
-
-        // Accumulate normals for each vertex
-        OutNormals[InTriangles[i]] += Normal;
-        OutNormals[InTriangles[i + 1]] += Normal;
-        OutNormals[InTriangles[i + 2]] += Normal;
-
-        // Count how many faces contribute to each vertex
-        NormalCounts[InTriangles[i]]++;
-        NormalCounts[InTriangles[i + 1]]++;
-        NormalCounts[InTriangles[i + 2]]++;
-    }
-
-    // Average the normals
-    for (int32 i = 0; i < NumVertices; ++i)
-    {
-        if (NormalCounts[i] > 0)
-        {
-            OutNormals[i] /= static_cast<float>(NormalCounts[i]);
-            OutNormals[i].Normalize();
-        }
-        else
-        {
-            OutNormals[i] = FVector::UpVector;  // Default normal for isolated vertices
-        }
     }
 }

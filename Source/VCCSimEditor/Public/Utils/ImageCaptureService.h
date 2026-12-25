@@ -119,5 +119,10 @@ private:
 
     bool bViewportSizeFixed = false;
     bool bSavedMotionBlur = false;
+    bool bSavedViewportCamera = false;
+    FVector SavedViewLocation = FVector::ZeroVector;
+    FRotator SavedViewRotation = FRotator::ZeroRotator;
+    float SavedViewFOV = 90.0f;
+    FIntPoint CurrentFixedViewportSize = FIntPoint::ZeroValue;
     int32 ViewportWarmupFrames = 3;
 };

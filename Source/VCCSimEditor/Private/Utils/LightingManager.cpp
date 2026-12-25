@@ -32,6 +32,46 @@ FLightingManager::~FLightingManager()
 {
 }
 
+ADirectionalLight* FLightingManager::FindPrimarySunLight(UWorld* World)
+{
+    if (!World) return nullptr;
+
+    ADirectionalLight* BestAtmo = nullptr;
+    float BestAtmoIntensity = -1.0f;
+    ADirectionalLight* BestVisible = nullptr;
+    float BestVisibleIntensity = -1.0f;
+    ADirectionalLight* FirstAny = nullptr;
+
+    for (TActorIterator<ADirectionalLight> It(World); It; ++It)
+    {
+        ADirectionalLight* Candidate = *It;
+        if (!Candidate) continue;
+        if (!FirstAny) FirstAny = Candidate;
+
+        UDirectionalLightComponent* LightComp = Cast<UDirectionalLightComponent>(Candidate->GetLightComponent());
+        if (!LightComp || !LightComp->bAffectsWorld || !LightComp->IsVisible() || Candidate->IsHiddenEd())
+        {
+            continue;
+        }
+
+        const float Intensity = LightComp->Intensity;
+        if (LightComp->IsUsedAsAtmosphereSunLight() && Intensity > BestAtmoIntensity)
+        {
+            BestAtmo = Candidate;
+            BestAtmoIntensity = Intensity;
+        }
+        if (Intensity > BestVisibleIntensity)
+        {
+            BestVisible = Candidate;
+            BestVisibleIntensity = Intensity;
+        }
+    }
+
+    if (BestAtmo) return BestAtmo;
+    if (BestVisible) return BestVisible;
+    return FirstAny;
+}
+
 void FLightingManager::ApplyLightingCondition(float ElevationDeg, float AzimuthDeg, bool bMarkDirty)
 {
     UWorld* CurrentWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
@@ -41,25 +81,7 @@ void FLightingManager::ApplyLightingCondition(float ElevationDeg, float AzimuthD
         return;
     }
 
-    ADirectionalLight* DirectionalLight = nullptr;
-    for (TActorIterator<ADirectionalLight> It(CurrentWorld); It; ++It)
-    {
-        ADirectionalLight* Candidate = *It;
-        if (!Candidate) continue;
-
-        UDirectionalLightComponent* LightComp = Candidate->GetComponent();
-        if (LightComp && LightComp->bAtmosphereSunLight)
-        {
-            DirectionalLight = Candidate;
-            break;
-        }
-
-        if (!DirectionalLight)
-        {
-            DirectionalLight = Candidate;
-        }
-    }
-
+    ADirectionalLight* DirectionalLight = FindPrimarySunLight(CurrentWorld);
     if (!DirectionalLight)
     {
         UE_LOG(LogLightingManager, Warning, TEXT("No Directional Light found in scene."));

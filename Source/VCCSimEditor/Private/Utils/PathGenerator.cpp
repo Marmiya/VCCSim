@@ -23,6 +23,9 @@
 #include "GameFramework/Actor.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/DynamicMeshComponent.h"
+#include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 
@@ -213,38 +216,82 @@ namespace
         return bIn;
     }
 
-    // Exact 1D squared-distance transform (Felzenszwalb & Huttenlocher): D[q] = min_p (F[p] + (q-p)^2),
-    // with Arg[q] = the argmin p. The 2D builder below runs this along columns then rows to get an exact
-    // Euclidean distance field plus, via Arg, the nearest occupied cell (feature transform).
+    // Exact 1D squared-distance transform (Felzenszwalb & Huttenlocher, O(N)):
+    // D[q] = min_p (F[p] + (q-p)^2), optionally writing argmin p to OutArg.
+    // Entries with F[p] >= InfVal are treated as unoccupied (infinity).
+    void DistanceTransform1D(const double* F, double* D, int32 N, TArray<int32>& V, TArray<double>& Z, int32* OutArg = nullptr)
+    {
+        if (N <= 0) return;
+        constexpr double InfVal = 1.0e18;
+        constexpr double BIG = 1.0e19;
+        if (V.Num() < N) V.SetNumUninitialized(N);
+        if (Z.Num() < N + 1) Z.SetNumUninitialized(N + 1);
+
+        int32 K = -1;
+        for (int32 Q = 0; Q < N; ++Q)
+        {
+            if (F[Q] >= InfVal) continue;
+            if (K < 0)
+            {
+                K = 0;
+                V[0] = Q;
+                Z[0] = -BIG;
+                Z[1] = BIG;
+                continue;
+            }
+            while (true)
+            {
+                const int32 R = V[K];
+                const double S = ((F[Q] + (double)Q * Q) - (F[R] + (double)R * R)) / (2.0 * (Q - R));
+                if (S <= Z[K])
+                {
+                    if (--K < 0)
+                    {
+                        K = 0;
+                        V[0] = Q;
+                        Z[0] = -BIG;
+                        Z[1] = BIG;
+                        break;
+                    }
+                }
+                else
+                {
+                    ++K;
+                    V[K] = Q;
+                    Z[K] = S;
+                    Z[K + 1] = BIG;
+                    break;
+                }
+            }
+        }
+        if (K < 0)
+        {
+            for (int32 Q = 0; Q < N; ++Q)
+            {
+                D[Q] = BIG;
+                if (OutArg) OutArg[Q] = 0;
+            }
+            return;
+        }
+        int32 J = 0;
+        for (int32 Q = 0; Q < N; ++Q)
+        {
+            while (Z[J + 1] < (double)Q) ++J;
+            const int32 P = V[J];
+            D[Q] = (double)(Q - P) * (Q - P) + F[P];
+            if (OutArg) OutArg[Q] = P;
+        }
+    }
+
     void DistanceTransform1D(const TArray<double>& F, TArray<double>& D, TArray<int32>& Arg)
     {
         const int32 N = F.Num();
         D.SetNumUninitialized(N);
         Arg.SetNumUninitialized(N);
         if (N == 0) return;
-        const double BIG = 1.0e19;
-        TArray<int32> V; V.SetNumUninitialized(N);
-        TArray<double> Z; Z.SetNumUninitialized(N + 1);
-        int32 K = 0;
-        V[0] = 0; Z[0] = -BIG; Z[1] = BIG;
-        for (int32 Q = 1; Q < N; ++Q)
-        {
-            double S = ((F[Q] + (double)Q * Q) - (F[V[K]] + (double)V[K] * V[K])) / (2.0 * Q - 2.0 * V[K]);
-            while (S <= Z[K])
-            {
-                --K;
-                S = ((F[Q] + (double)Q * Q) - (F[V[K]] + (double)V[K] * V[K])) / (2.0 * Q - 2.0 * V[K]);
-            }
-            ++K; V[K] = Q; Z[K] = S; Z[K + 1] = BIG;
-        }
-        K = 0;
-        for (int32 Q = 0; Q < N; ++Q)
-        {
-            while (Z[K + 1] < (double)Q) ++K;
-            const int32 P = V[K];
-            D[Q] = (double)(Q - P) * (Q - P) + F[P];
-            Arg[Q] = P;
-        }
+        TArray<int32> V;
+        TArray<double> Z;
+        DistanceTransform1D(F.GetData(), D.GetData(), N, V, Z, Arg.GetData());
     }
 
     // Concave-aware standoff rings around a footprint, at constant distance Margin. The footprint is
@@ -604,47 +651,89 @@ bool FPathGenerator::IsGroundLikeActor(UWorld* World, const AActor* Actor, const
     if (MaxXY < Params.GroundMinFootprint) return false;
     if (!World) return false;
 
-    // (3) low: compare the actor's own surface just INSIDE each footprint edge against the terrain
-    // just OUTSIDE that edge. Sampling locally at the edges (not global Max.Z) keeps a big SLOPED
-    // ground tile — level with its neighbours all the way round — from looking like a structure,
-    // while an elevated flat roof shows a large step at every edge. Median over the ring.
-    const double RIn = HalfXY * 0.7;
-    const double ROut = HalfXY * 1.3 + 50.0;
+    // (3) low: compare the actor's own surface just INSIDE each OBB edge against the terrain
+    // just OUTSIDE that edge. Sampling along the oriented box handles elongated roads/sidewalks
+    // (where a circle of radius max(Extent.X, Y) misses the narrow mesh), and picking the highest
+    // external surface at/below the actor avoids picking underground basements as GroundZ.
+    const FVerticalOBB OBB = BuildActorOBB(Actor);
+    const FVector2D CenterXY = OBB.bValid ? FVector2D(OBB.Center.X, OBB.Center.Y) : FVector2D(Origin.X, Origin.Y);
+    const FVector2D AxisX    = OBB.bValid ? OBB.AxisX  : FVector2D(1.0, 0.0);
+    const FVector2D AxisY(-AxisX.Y, AxisX.X);
+    const double HX = OBB.bValid ? FMath::Max(OBB.HalfXY.X, 1.0) : FMath::Max((double)Extent.X, 1.0);
+    const double HY = OBB.bValid ? FMath::Max(OBB.HalfXY.Y, 1.0) : FMath::Max((double)Extent.Y, 1.0);
+
     const double ZTop = Origin.Z + Extent.Z + 1000.0;
     const double ZBot = Origin.Z - Extent.Z - 100000.0;
 
+    // 8 sample pairs around the 4 OBB sides (2 per side at ±0.5 along the side).
+    const double OutPadX = FMath::Clamp(HX * 0.25, 30.0, 150.0);
+    const double OutPadY = FMath::Clamp(HY * 0.25, 30.0, 150.0);
+    const double InFrac  = 0.75;
+    struct FSamplePair { FVector2D InLocal; FVector2D OutLocal; };
+    const FSamplePair Samples[8] = {
+        { {  HX * InFrac, -HY * 0.45 }, {  HX + OutPadX, -HY * 0.45 } },
+        { {  HX * InFrac,  HY * 0.45 }, {  HX + OutPadX,  HY * 0.45 } },
+        { { -HX * InFrac, -HY * 0.45 }, { -HX - OutPadX, -HY * 0.45 } },
+        { { -HX * InFrac,  HY * 0.45 }, { -HX - OutPadX,  HY * 0.45 } },
+        { { -HX * 0.45,  HY * InFrac }, { -HX * 0.45,  HY + OutPadY } },
+        { {  HX * 0.45,  HY * InFrac }, {  HX * 0.45,  HY + OutPadY } },
+        { { -HX * 0.45, -HY * InFrac }, { -HX * 0.45, -HY - OutPadY } },
+        { {  HX * 0.45, -HY * InFrac }, {  HX * 0.45, -HY - OutPadY } },
+    };
+
     TArray<double> Rises;
-    const int32 K = 8;
-    for (int32 i = 0; i < K; ++i)
+    Rises.Reserve(8);
+    for (const FSamplePair& Pair : Samples)
     {
-        const double Ang = (2.0 * PI * i) / K;
-        const double C = FMath::Cos(Ang), S = FMath::Sin(Ang);
+        const FVector2D InXY  = CenterXY + AxisX * Pair.InLocal.X  + AxisY * Pair.InLocal.Y;
+        const FVector2D OutXY = CenterXY + AxisX * Pair.OutLocal.X + AxisY * Pair.OutLocal.Y;
 
-        // terrain just outside the footprint (ignore A): lowest penetrating hit
-        FCollisionQueryParams OutQP; OutQP.bTraceComplex = true; OutQP.AddIgnoredActor(Actor);
-        TArray<FHitResult> OutHits;
-        const FVector OutA(Origin.X + ROut * C, Origin.Y + ROut * S, ZTop);
-        const FVector OutB(Origin.X + ROut * C, Origin.Y + ROut * S, ZBot);
-        if (!World->LineTraceMultiByChannel(OutHits, OutA, OutB, ECC_Visibility, OutQP) || OutHits.Num() == 0)
-            continue;
-        double GroundZ = ZTop;
-        for (const FHitResult& H : OutHits) GroundZ = FMath::Min(GroundZ, (double)H.ImpactPoint.Z);
-
-        // this actor's own surface just inside the edge: highest hit that belongs to A
+        // First find this actor's own surface just inside the edge: highest hit belonging to Actor.
         FCollisionQueryParams InQP; InQP.bTraceComplex = true;
         TArray<FHitResult> InHits;
-        const FVector InA(Origin.X + RIn * C, Origin.Y + RIn * S, ZTop);
-        const FVector InB(Origin.X + RIn * C, Origin.Y + RIn * S, ZBot);
-        World->LineTraceMultiByChannel(InHits, InA, InB, ECC_Visibility, InQP);
+        World->LineTraceMultiByChannel(InHits, FVector(InXY.X, InXY.Y, ZTop), FVector(InXY.X, InXY.Y, ZBot), ECC_Visibility, InQP);
         bool bSurf = false;
         double SurfZ = 0.0;
         for (const FHitResult& H : InHits)
+        {
             if (H.GetActor() == Actor && (!bSurf || H.ImpactPoint.Z > SurfZ))
             {
                 SurfZ = H.ImpactPoint.Z;
                 bSurf = true;
             }
+        }
         if (!bSurf) continue;
+
+        // Terrain just outside the footprint (ignore Actor): highest hit not wildly above SurfZ
+        // (avoids hitting underground basements below the road or overhanging roofs far above it).
+        FCollisionQueryParams OutQP; OutQP.bTraceComplex = true; OutQP.AddIgnoredActor(Actor);
+        TArray<FHitResult> OutHits;
+        if (!World->LineTraceMultiByChannel(OutHits, FVector(OutXY.X, OutXY.Y, ZTop), FVector(OutXY.X, OutXY.Y, ZBot), ECC_Visibility, OutQP) || OutHits.Num() == 0)
+            continue;
+
+        bool bFoundBelow = false;
+        double GroundZ = -BIG_NUMBER;
+        double ClosestZ = OutHits[0].ImpactPoint.Z;
+        double ClosestDist = FMath::Abs(ClosestZ - SurfZ);
+        for (const FHitResult& H : OutHits)
+        {
+            const double HZ = H.ImpactPoint.Z;
+            if (HZ <= SurfZ + 100.0 && (!bFoundBelow || HZ > GroundZ))
+            {
+                GroundZ = HZ;
+                bFoundBelow = true;
+            }
+            const double D = FMath::Abs(HZ - SurfZ);
+            if (D < ClosestDist)
+            {
+                ClosestDist = D;
+                ClosestZ = HZ;
+            }
+        }
+        if (!bFoundBelow)
+        {
+            GroundZ = ClosestZ;
+        }
 
         Rises.Add(SurfZ - GroundZ);
     }
@@ -658,9 +747,8 @@ bool FPathGenerator::IsGroundLikeActor(UWorld* World, const AActor* Actor, const
 namespace
 {
     // Order-independent signature of (actor set + their transforms + detection params). Locations are
-    // quantised to 1 cm and rotations to 1 degree, so sub-threshold jitter does not bust the cache
-    // while any real move/add/remove/param change does. Order independence (summation) lets the two
-    // callers pass the enabled actors in different orders and still hit the same cache entry.
+    // quantised to 1 cm, rotations to 1 degree, scales to 0.01, so any real move/scale/param change
+    // busts the cache while order independence still hits across different caller orders.
     uint32 ComputeDetectSignature(const TArray<AActor*>& Actors,
         const FPathGenerator::FBuildingDetectParams& P)
     {
@@ -671,6 +759,7 @@ namespace
             const FTransform Xf = A->GetActorTransform();
             const FVector T = Xf.GetLocation();
             const FRotator R = Xf.Rotator();
+            const FVector S = Xf.GetScale3D();
             uint32 H = GetTypeHash(A->GetFName());
             H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(T.X));
             H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(T.Y));
@@ -678,6 +767,9 @@ namespace
             H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(R.Yaw));
             H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(R.Pitch));
             H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(R.Roll));
+            H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(S.X * 100.f));
+            H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(S.Y * 100.f));
+            H = HashCombine(H, (uint32)(int32)FMath::RoundToFloat(S.Z * 100.f));
             Sum += H;
         }
         // Fold the manual ground overrides in (order-independent) so editing that list busts the cache.
@@ -691,12 +783,16 @@ namespace
         Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.ConnectGap));
         Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.MinBuildingHeight));
         Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.MinBuildingFootprint));
+        Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.GroundFlatRatio * 1000.f));
+        Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.GroundMinFootprint));
+        Sig = HashCombine(Sig, (uint32)(int32)FMath::RoundToFloat(P.GroundMaxRise));
         return Sig;
     }
 
     FCriticalSection GBuildingCacheCS;
     bool GBuildingCacheValid = false;
     uint32 GBuildingCacheSig = 0;
+    TWeakObjectPtr<UWorld> GBuildingCacheWorld;
     TArray<FPathGenerator::FOrbitTarget> GBuildingCache;
 }
 
@@ -704,16 +800,19 @@ void FPathGenerator::InvalidateBuildingCache()
 {
     FScopeLock Lock(&GBuildingCacheCS);
     GBuildingCacheValid = false;
+    GBuildingCacheWorld.Reset();
     GBuildingCache.Reset();
 }
 
 TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildingsCached(
     UWorld* World, const TArray<AActor*>& Actors, const FBuildingDetectParams& Params)
 {
+    if (!World) return {};
+
     const uint32 Sig = ComputeDetectSignature(Actors, Params);
     {
         FScopeLock Lock(&GBuildingCacheCS);
-        if (GBuildingCacheValid && GBuildingCacheSig == Sig)
+        if (GBuildingCacheValid && GBuildingCacheSig == Sig && GBuildingCacheWorld.Get() == World)
         {
             // A stale entry can still reference actors destroyed since (e.g. a map reload that reused
             // the signature); validate before trusting the memo.
@@ -732,6 +831,7 @@ TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildingsCached(
     {
         FScopeLock Lock(&GBuildingCacheCS);
         GBuildingCacheSig = Sig;
+        GBuildingCacheWorld = World;
         GBuildingCache = Result;
         GBuildingCacheValid = true;
     }
@@ -741,6 +841,7 @@ TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildingsCached(
 TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildings(
     UWorld* World, const TArray<AActor*>& Actors, const FBuildingDetectParams& Params)
 {
+    if (!World) return {};
     // Drop ground (else it bridges every building into one). No per-piece size filter — connectivity
     // decides membership, so small genuine attachments (rooftop AC units, parapets) are kept. The
     // ground test ray-casts per actor, so classify in parallel (the game thread is parked in
@@ -869,6 +970,7 @@ TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildings(
                 && FMath::Abs(FVector2D::DotProduct(D, AY)) <= O.HalfXY.Y;
         };
 
+        const double RoofMaxGap = FMath::Max((double)Params.ConnectGap, 50.0);
         for (int32 i = 0; i < N; ++i)
         {
             if (!SOBB[i].bValid) continue;
@@ -877,8 +979,8 @@ TArray<FPathGenerator::FOrbitTarget> FPathGenerator::DetectBuildings(
                 if (i == j || !SOBB[j].bValid) continue;
                 if (Find(i) == Find(j)) continue;
                 const double JMid = 0.5 * (SOBB[j].MinZ + SOBB[j].MaxZ);
-                if (SOBB[i].Center.Z < JMid) continue;                                   // i not on j's upper part
-                if (!PointInOBBXY(SOBB[j], SOBB[i].Center.X, SOBB[i].Center.Y)) continue; // i's centre over j
+                if (SOBB[i].MinZ < JMid || SOBB[i].MinZ > SOBB[j].MaxZ + RoofMaxGap) continue; // i must sit on j's roof
+                if (!PointInOBBXY(SOBB[j], SOBB[i].Center.X, SOBB[i].Center.Y)) continue;      // i's centre over j
                 Parent[Find(i)] = Find(j);
             }
         }
@@ -1041,62 +1143,6 @@ namespace
         }
     };
 
-    // Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, O(N)).
-    // F holds squared distances (or >= 1e18f for unoccupied); D receives the lower envelope.
-    void ComputeEDT1D(const float* F, float* D, int32 N, TArray<int32>& V, TArray<float>& Z)
-    {
-        constexpr float InfVal = 1e18f;
-        int32 k = -1;
-        for (int32 q = 0; q < N; ++q)
-        {
-            if (F[q] >= InfVal) continue;
-            if (k < 0)
-            {
-                k = 0;
-                V[0] = q;
-                Z[0] = -FLT_MAX;
-                Z[1] = FLT_MAX;
-                continue;
-            }
-            while (true)
-            {
-                const int32 r = V[k];
-                const float S = ((F[q] + float(q * q)) - (F[r] + float(r * r))) / float(2 * (q - r));
-                if (S <= Z[k])
-                {
-                    if (--k < 0)
-                    {
-                        k = 0;
-                        V[0] = q;
-                        Z[0] = -FLT_MAX;
-                        Z[1] = FLT_MAX;
-                        break;
-                    }
-                }
-                else
-                {
-                    ++k;
-                    V[k] = q;
-                    Z[k] = S;
-                    Z[k + 1] = FLT_MAX;
-                    break;
-                }
-            }
-        }
-        if (k < 0)
-        {
-            for (int32 q = 0; q < N; ++q) D[q] = 1e20f;
-            return;
-        }
-        int32 j = 0;
-        for (int32 q = 0; q < N; ++q)
-        {
-            while (Z[j + 1] < float(q)) ++j;
-            const float Diff = float(q - V[j]);
-            D[q] = Diff * Diff + F[V[j]];
-        }
-    }
-
     // One downward ray per cell, penetrating non-targets, records the topmost TARGET surface beneath
     // the column (the DSM) and marks the cell occupied. When bUseFocusMask is set, also records hits
     // on FocusTargets (non-ground or buildings) and dilates that mask by FocusBufferCm in XY using an
@@ -1188,16 +1234,16 @@ namespace
             const int32 W = Grid.NumX;
             const int32 H = Grid.NumY;
             const int32 MaxDim = FMath::Max(W, H);
-            TArray<float> DistSq;
+            TArray<double> DistSq;
             DistSq.SetNumUninitialized(W * H);
             for (int32 i = 0; i < W * H; ++i)
             {
-                DistSq[i] = Grid.FocusOccupied[i] ? 0.f : 1e20f;
+                DistSq[i] = Grid.FocusOccupied[i] ? 0.0 : 1.0e19;
             }
 
-            TArray<float> LineIn, LineOut;
+            TArray<double> LineIn, LineOut;
             TArray<int32> V;
-            TArray<float> Z;
+            TArray<double> Z;
             LineIn.SetNumUninitialized(MaxDim);
             LineOut.SetNumUninitialized(MaxDim);
             V.SetNumUninitialized(MaxDim);
@@ -1206,20 +1252,20 @@ namespace
             // Pass 1: along X
             for (int32 iy = 0; iy < H; ++iy)
             {
-                float* Row = DistSq.GetData() + iy * W;
-                ComputeEDT1D(Row, LineOut.GetData(), W, V, Z);
-                FMemory::Memcpy(Row, LineOut.GetData(), W * sizeof(float));
+                double* Row = DistSq.GetData() + iy * W;
+                DistanceTransform1D(Row, LineOut.GetData(), W, V, Z);
+                FMemory::Memcpy(Row, LineOut.GetData(), W * sizeof(double));
             }
             // Pass 2: along Y
             for (int32 ix = 0; ix < W; ++ix)
             {
                 for (int32 iy = 0; iy < H; ++iy) LineIn[iy] = DistSq[iy * W + ix];
-                ComputeEDT1D(LineIn.GetData(), LineOut.GetData(), H, V, Z);
+                DistanceTransform1D(LineIn.GetData(), LineOut.GetData(), H, V, Z);
                 for (int32 iy = 0; iy < H; ++iy) DistSq[iy * W + ix] = LineOut[iy];
             }
 
-            const float RadiusCells = FocusBufferCm / Grid.CellSize;
-            const float RadiusSq = RadiusCells * RadiusCells + 1e-4f;
+            const double RadiusCells = (double)FocusBufferCm / Grid.CellSize;
+            const double RadiusSq = RadiusCells * RadiusCells + 1e-4;
             for (int32 i = 0; i < W * H; ++i)
             {
                 Grid.FocusOccupied[i] = (DistSq[i] <= RadiusSq) ? 1 : 0;
@@ -1281,6 +1327,7 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
 {
     if (!Params.World)
     {
+        OnComplete.ExecuteIfBound(FGeneratedPath());
         return;
     }
 
@@ -1314,6 +1361,7 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
     }
     if (!RegionBox.IsValid)
     {
+        OnComplete.ExecuteIfBound(FGeneratedPath());
         return;
     }
 
@@ -1346,19 +1394,21 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
         }
         else
         {
-            // Expand the focus bounds in XY by Buffer + max tilt standoff + half footprint so tilted
-            // passes can stand outside the structure over adjacent ground to frame its edge, while
-            // keeping the 256x256 height map concentrated on the area of interest instead of open fields.
+            // Expand the focus bounds in XY by Buffer + true footprint center offset + half footprint
+            // so tilted passes can stand outside the structure over adjacent ground to frame its edge.
+            const float MaxRayRad = FMath::DegreesToRadians(80.f);
             const float TiltRad = FMath::DegreesToRadians(FMath::Clamp(Params.NadirTiltAngle, 0.f, 85.f));
-            const float ANear = FMath::Clamp(TiltRad - VFovRad * 0.5f, -1.5f, 1.5f);
-            const float AFar  = FMath::Clamp(TiltRad + VFovRad * 0.5f, -1.5f, 1.5f);
-            const float MaxFAlong = Params.NadirAltitude * FMath::Max(FMath::Tan(AFar) - FMath::Tan(ANear), 0.01f);
+            const float ANear = FMath::Clamp(TiltRad - VFovRad * 0.5f, -MaxRayRad, MaxRayRad);
+            const float AFar  = FMath::Clamp(TiltRad + VFovRad * 0.5f, -MaxRayRad, MaxRayRad);
+            const float TanNear = FMath::Tan(ANear);
+            const float TanFar  = FMath::Tan(AFar);
+            const float MaxFAlong = Params.NadirAltitude * FMath::Max(TanFar - TanNear, 0.01f);
             const float PhiMin = (ANear <= 0.f && AFar >= 0.f)
                 ? 0.f : FMath::Min(FMath::Abs(ANear), FMath::Abs(AFar));
             const float MaxFAcross = 2.f * Params.NadirAltitude * FMath::Tan(HFovRad * 0.5f) / FMath::Max(FMath::Cos(PhiMin), 0.05f);
-            const float MaxTiltShift = Params.NadirAltitude * FMath::Tan(TiltRad);
+            const float MaxCenterOffset = 0.5f * Params.NadirAltitude * (TanFar + TanNear);
             const float PadXY = FMath::Max(Params.SurveyGroundBuffer, 0.f)
-                + MaxTiltShift + 0.5f * FMath::Max(MaxFAlong, MaxFAcross);
+                + FMath::Abs(MaxCenterOffset) + 0.5f * FMath::Max(MaxFAlong, MaxFAcross);
 
             SurveyBox = FBox(
                 FVector(FocusBox.Min.X - PadXY, FocusBox.Min.Y - PadXY, RegionBox.Min.Z),
@@ -1473,9 +1523,10 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                 }
             }
 
-            // Actual mesh vertices (coarsest LOD, world space) of every member. Folded into the per-ring
-            // footprint raster so a concave plan modelled as ONE mesh (whose component box is a plain
-            // rectangle) still recovers its true outline — component boxes alone cannot.
+            // Actual mesh vertices (coarsest LOD, world space) of every member, covering
+            // StaticMeshComponent, InstancedStaticMeshComponent (per-instance transforms), and
+            // DynamicMeshComponent. Folded into the per-ring footprint raster so concave plans
+            // recover their true outline instead of a plain rectangle.
             TArray<FVector> MeshVertsWorld;
             for (const TWeakObjectPtr<AActor>& WA : Building.Actors)
             {
@@ -1491,11 +1542,41 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                     const int32 LOD = SM->GetRenderData()->LODResources.Num() - 1;
                     const FPositionVertexBuffer& PVB =
                         SM->GetRenderData()->LODResources[LOD].VertexBuffers.PositionVertexBuffer;
-                    const FTransform Xf = SMC->GetComponentTransform();
                     const uint32 NumV = PVB.GetNumVertices();
-                    MeshVertsWorld.Reserve(MeshVertsWorld.Num() + (int32)NumV);
-                    for (uint32 v = 0; v < NumV; ++v)
-                        MeshVertsWorld.Add(Xf.TransformPosition((FVector)PVB.VertexPosition(v)));
+                    if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(SMC))
+                    {
+                        const int32 NumInst = ISM->GetInstanceCount();
+                        MeshVertsWorld.Reserve(MeshVertsWorld.Num() + static_cast<int32>(NumV) * NumInst);
+                        for (int32 InstIdx = 0; InstIdx < NumInst; ++InstIdx)
+                        {
+                            FTransform InstXf;
+                            if (!ISM->GetInstanceTransform(InstIdx, InstXf, /*bWorldSpace=*/true)) continue;
+                            for (uint32 v = 0; v < NumV; ++v)
+                                MeshVertsWorld.Add(InstXf.TransformPosition((FVector)PVB.VertexPosition(v)));
+                        }
+                    }
+                    else
+                    {
+                        const FTransform Xf = SMC->GetComponentTransform();
+                        MeshVertsWorld.Reserve(MeshVertsWorld.Num() + (int32)NumV);
+                        for (uint32 v = 0; v < NumV; ++v)
+                            MeshVertsWorld.Add(Xf.TransformPosition((FVector)PVB.VertexPosition(v)));
+                    }
+                }
+
+                TArray<UDynamicMeshComponent*> DMCs;
+                A->GetComponents<UDynamicMeshComponent>(DMCs);
+                for (UDynamicMeshComponent* DMC : DMCs)
+                {
+                    if (!DMC || !DMC->IsRegistered()) continue;
+                    const UE::Geometry::FDynamicMesh3* DynMesh = DMC->GetMesh();
+                    if (!DynMesh || DynMesh->VertexCount() <= 0) continue;
+                    const FTransform Xf = DMC->GetComponentTransform();
+                    MeshVertsWorld.Reserve(MeshVertsWorld.Num() + DynMesh->VertexCount());
+                    for (int32 Vid : DynMesh->VertexIndicesItr())
+                    {
+                        MeshVertsWorld.Add(Xf.TransformPosition((FVector)DynMesh->GetVertex(Vid)));
+                    }
                 }
             }
 
@@ -1784,7 +1865,7 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                         const TArray<FVector>& SurfacePoints = AllRingSurfacePoints[r];
                         const TArray<bool>& Valid = AllRingValid[r];
                         const int32 M = OrbitPoints.Num();
-                        if (M < 4) continue;
+                        if (M < 3) continue;
 
                         TArray<FVector> RingPositions;
                         TArray<FRotator> RingRotations;
@@ -1879,12 +1960,17 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                 const float HalfHFov = HFovRad * 0.5f;
                 const float HalfVFov = VFovRad * 0.5f;
 
-                // (along-VFOV, across-HFOV) ground footprint for a camera tilted Tau rad off nadir.
-                auto TiltedFootprint = [&](float Tau, float& OutAlong, float& OutAcross)
+                // (along-VFOV, across-HFOV, true footprint midpoint offset) for a camera tilted Tau rad off nadir.
+                // Using the midpoint 0.5*(d_near + d_far) instead of H*tan(Tau) accounts for tan()'s convexity.
+                auto TiltedFootprint = [&](float Tau, float& OutAlong, float& OutAcross, float& OutCenterOffset)
                 {
-                    const float ANear = FMath::Clamp(Tau - HalfVFov, -1.5f, 1.5f);
-                    const float AFar  = FMath::Clamp(Tau + HalfVFov, -1.5f, 1.5f);
-                    OutAlong = NadirAltitude * FMath::Max(FMath::Tan(AFar) - FMath::Tan(ANear), 0.01f);
+                    const float MaxRayRad = FMath::DegreesToRadians(80.f);
+                    const float ANear = FMath::Clamp(Tau - HalfVFov, -MaxRayRad, MaxRayRad);
+                    const float AFar  = FMath::Clamp(Tau + HalfVFov, -MaxRayRad, MaxRayRad);
+                    const float TanNear = FMath::Tan(ANear);
+                    const float TanFar  = FMath::Tan(AFar);
+                    OutAlong = NadirAltitude * FMath::Max(TanFar - TanNear, 0.01f);
+                    OutCenterOffset = 0.5f * NadirAltitude * (TanFar + TanNear);
                     const float PhiMin = (ANear <= 0.f && AFar >= 0.f)
                         ? 0.f : FMath::Min(FMath::Abs(ANear), FMath::Abs(AFar));
                     OutAcross = 2.f * NadirAltitude * FMath::Tan(HalfHFov) / FMath::Max(FMath::Cos(PhiMin), 0.05f);
@@ -1921,13 +2007,12 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
 
                 for (const FSurveyPass& Pass : Passes)
                 {
-                    float FAlong, FAcross;
-                    TiltedFootprint(FMath::DegreesToRadians(Pass.TiltDeg), FAlong, FAcross);
+                    float FAlong, FAcross, FootprintCenterOffset;
+                    TiltedFootprint(FMath::DegreesToRadians(Pass.TiltDeg), FAlong, FAcross, FootprintCenterOffset);
                     const float LeanStep = FMath::Max(FAlong  * FMath::Max(1.f - SurveyHOverlap, 0.05f), 10.f);
                     const float PerpStep = FMath::Max(FAcross * FMath::Max(1.f - SurveyHOverlap, 0.05f), 10.f);
                     const float StepX = Pass.bLeanAlongX ? LeanStep : PerpStep;
                     const float StepY = Pass.bLeanAlongX ? PerpStep : LeanStep;
-                    const float TiltShift = NadirAltitude * FMath::Tan(FMath::DegreesToRadians(Pass.TiltDeg));
                     const float MinMeshFraction = 0.8f;
                     // Focus test rectangle (central 50% of view, widened to >= 0.55*Step at low overlap so
                     // adjacent poses tile without gaps and never miss a small target).
@@ -1945,14 +2030,9 @@ void FPathGenerator::GenerateConformalOrbit(const FConformalOrbitParams& Params,
                         const float StripYawRad = FMath::DegreesToRadians(StripYaw);
                         const FRotator PoseRot(-(90.f - Pass.TiltDeg), StripYaw, 0.f);
 
-                        // Cull poses aimed mostly at empty background (the scene isn't a clean rectangle, so
-                        // the region box overhangs into void at the edges/corners). The footprint sits a
-                        // tilt-shift downrange of the camera along this strip's lean; if under 80% overlaps
-                        // mesh (>20% empty), drop the pose. When a focus mask is active (SkipGround /
-                        // BuildingsOnly), also drop poses whose projected look-at core misses the buffered
-                        // focus targets (culls open empty ground while keeping tilted views looking at buildings).
-                        const float ShiftX = TiltShift * FMath::Cos(StripYawRad);
-                        const float ShiftY = TiltShift * FMath::Sin(StripYawRad);
+                        // Cull poses aimed mostly at empty background using the true tilted footprint midpoint.
+                        const float ShiftX = FootprintCenterOffset * FMath::Cos(StripYawRad);
+                        const float ShiftY = FootprintCenterOffset * FMath::Sin(StripYawRad);
 
                         TArray<FVector> StripPos;
                         for (float X = MinX; X <= MaxX + KINDA_SMALL_NUMBER; X += StepX)

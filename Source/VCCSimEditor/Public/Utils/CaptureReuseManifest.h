@@ -60,6 +60,7 @@ public:
      *  directory that still exists, or empty if none qualifies. */
     FString FindGtMaterialsOwner(const FString& GtMaterialsKey) const;
 
+    const FCaptureReuseEntry* FindEntry(const FString& CaptureName) const { return Entries.Find(CaptureName); }
     void AddOrUpdate(const FString& CaptureName, const FCaptureReuseEntry& Entry);
     void Remove(const FString& CaptureName);
 

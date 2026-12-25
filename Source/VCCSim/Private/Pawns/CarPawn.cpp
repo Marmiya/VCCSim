@@ -115,13 +115,13 @@ void ACarPawn::Tick(float DeltaSeconds)
 
 void ACarPawn::SetTraceIgnores()
 {
-	// Find all actors which has Tag IgnoreTrace.
+	ActorsToIgnore.Reset();
+	if (!GetWorld()) return;
+
+	// Find all actors which have Tag IgnoreTrace.
 	TArray<AActor*> FoundActors;
 	UGameplayStatics::GetAllActorsWithTag(GetWorld(), "IgnoreTrace", FoundActors);
-	for (AActor* Actor : FoundActors)
-	{
-		ActorsToIgnore.Add(Actor);
-	}
+	ActorsToIgnore.Append(FoundActors);
 }
 
 // void ACarPawn::CarMeshSetup()
@@ -144,27 +144,30 @@ void ACarPawn::SetTraceIgnores()
 
 void ACarPawn::CalculateDistance()
 {
-	if (Path)
+	if (Path && Path->Spline)
 	{
-		Laps = FMath::Floor(DistanceTraveled / Path->Spline->GetSplineLength());
-		CourseDistance = DistanceTraveled - Laps * Path->Spline->GetSplineLength();
+		const double SplineLen = Path->Spline->GetSplineLength();
+		if (SplineLen > KINDA_SMALL_NUMBER)
+		{
+			Laps = FMath::Floor(DistanceTraveled / SplineLen);
+			CourseDistance = DistanceTraveled - Laps * SplineLen;
+			return;
+		}
 	}
-	else
-	{
-		CourseDistance = DistanceTraveled;
-	}
+	CourseDistance = DistanceTraveled;
 }
 
 void ACarPawn::FollowThePathAndSteer()
 {
-	if (Path)
+	if (Path && Path->Spline)
 	{
+		const float SafeDeltaTime = (TickFPS > KINDA_SMALL_NUMBER) ? (1.0f / TickFPS) : (1.0f / 60.0f);
 		const auto NewLocation = Path->Spline->GetLocationAtDistanceAlongSpline(
 			CourseDistance, ESplineCoordinateSpace::World);
 		const auto NextRotation = Path->Spline->GetRotationAtDistanceAlongSpline(
 			CourseDistance, ESplineCoordinateSpace::World);
 		const auto NewRotation = FMath::RInterpTo(GetActorRotation(), NextRotation,
-			1 / TickFPS, 8.f);
+			SafeDeltaTime, 8.f);
 		if (TraceGround)
 		{
 			SetActorLocationAndRotation(NewLocation,
@@ -180,7 +183,7 @@ void ACarPawn::FollowThePathAndSteer()
 		const auto DeltaYaw = -FMath::FindDeltaAngleDegrees(
 			FrontRotation.Yaw, GetActorRotation().Yaw);
 		Steering = FMath::Clamp(
-			FMath::FInterpTo(Steering, DeltaYaw, 1 / TickFPS, 3.f),
+			FMath::FInterpTo(Steering, DeltaYaw, SafeDeltaTime, 3.f),
 			-45.f, 45.f);
 	}
 }
@@ -280,8 +283,9 @@ void ACarPawn::WheelsGroundTrace()
 		if (GetWorld()->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd,
 			ECollisionChannel::ECC_Visibility, TraceParams))
 		{
-			Wheel->SetWorldLocation(HitResult.Location + 0.95 *
-				Wheel->GetStaticMesh()->GetBoundingBox().Max.Z * UpVector);
+			UStaticMesh* StaticMesh = Wheel->GetStaticMesh();
+			const double WheelHalfHeight = StaticMesh ? (0.95 * StaticMesh->GetBoundingBox().Max.Z) : 20.0;
+			Wheel->SetWorldLocation(HitResult.Location + WheelHalfHeight * UpVector);
 		}
 		else
 		{
@@ -306,16 +310,30 @@ void ACarPawn::ChassisRollandPitch()
 	const auto FRZ = WheelFR->GetComponentLocation().Z;
 	const auto RLZ = WheelRL->GetComponentLocation().Z;
 	const auto RRZ = WheelRR->GetComponentLocation().Z;
-	ChassisRoll = FMath::Clamp(
-		(AsinD((FLZ-FRZ)/(2*FrontWheelsSideOffset))
-		+AsinD((RLZ-RRZ)/(2*FrontWheelsSideOffset)))
-		/2.,
-		-85., 85.);
-	ChassisPitch = FMath::Clamp(
-		(AsinD((FLZ-RLZ)/(RearAxleOffset+FrontAxleOffset)) +
-		AsinD((FRZ-RRZ)/(RearAxleOffset+FrontAxleOffset)))
-		/ 2.,
-		-85., 85.);
+	const double TrackWidth = 2.0 * FrontWheelsSideOffset;
+	const double WheelBase = RearAxleOffset + FrontAxleOffset;
+	if (TrackWidth > KINDA_SMALL_NUMBER)
+	{
+		ChassisRoll = FMath::Clamp(
+			(AsinD(FMath::Clamp((FLZ - FRZ) / TrackWidth, -1.0, 1.0))
+			+ AsinD(FMath::Clamp((RLZ - RRZ) / TrackWidth, -1.0, 1.0))) / 2.0,
+			-85.0, 85.0);
+	}
+	else
+	{
+		ChassisRoll = 0.0;
+	}
+	if (WheelBase > KINDA_SMALL_NUMBER)
+	{
+		ChassisPitch = FMath::Clamp(
+			(AsinD(FMath::Clamp((FLZ - RLZ) / WheelBase, -1.0, 1.0)) +
+			AsinD(FMath::Clamp((FRZ - RRZ) / WheelBase, -1.0, 1.0))) / 2.0,
+			-85.0, 85.0);
+	}
+	else
+	{
+		ChassisPitch = 0.0;
+	}
 }
 
 void ACarPawn::ChassisRelocation()
@@ -386,7 +404,8 @@ void ACarPawn::Vibrations()
 
 void ACarPawn::CalculateSpeed()
 {
-	bSpeed = (CourseDistance - LastCourseDistance) / (1 / TickFPS) * 0.01;
+	const double SafeFPS = (TickFPS > KINDA_SMALL_NUMBER) ? TickFPS : 60.0;
+	bSpeed = (CourseDistance - LastCourseDistance) * SafeFPS * 0.01;
 	LastCourseDistance = CourseDistance;
 }
 
@@ -430,6 +449,10 @@ double ACarPawn::PerlinNoise(double TimeOffset, double Speed, double Amount,
 double ACarPawn::CalculateWheelRotation(USceneComponent* WheelMesh,
 	double Offset)
 {
+	if (!WheelMesh || WheelMesh->Bounds.SphereRadius <= KINDA_SMALL_NUMBER)
+	{
+		return Offset;
+	}
 	return Offset + CourseDistance / (WheelMesh->Bounds.SphereRadius * 2. * PI) * 360.;
 }
 
@@ -480,10 +503,18 @@ bool ACarPawn::SetTarget(const FVector& TargetPosition, const FRotator& TargetRo
 
 	if (!Path)
 	{
-		AsyncTask(ENamedThreads::GameThread, [this, Positions, Rotations]()
+		TWeakObjectPtr<ACarPawn> WeakThis(this);
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, Positions, Rotations]()
 			{
-				Path = GetWorld()->SpawnActor<AVCCSimPath>();
-				Path->SetNewTrajectory(Positions, Rotations);
+				ACarPawn* Self = WeakThis.Get();
+				if (Self && Self->GetWorld())
+				{
+					Self->Path = Self->GetWorld()->SpawnActor<AVCCSimPath>();
+					if (Self->Path)
+					{
+						Self->Path->SetNewTrajectory(Positions, Rotations);
+					}
+				}
 			});
 		return true;
 	}
@@ -497,10 +528,18 @@ bool ACarPawn::SetPath(const TArray<FVector>& Positions, const TArray<FRotator>&
 {
 	if (!Path)
 	{
-		AsyncTask(ENamedThreads::GameThread, [this, Positions, Rotations]()
+		TWeakObjectPtr<ACarPawn> WeakThis(this);
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, Positions, Rotations]()
 			{
-				Path = GetWorld()->SpawnActor<AVCCSimPath>();
-				Path->SetNewTrajectory(Positions, Rotations);
+				ACarPawn* Self = WeakThis.Get();
+				if (Self && Self->GetWorld())
+				{
+					Self->Path = Self->GetWorld()->SpawnActor<AVCCSimPath>();
+					if (Self->Path)
+					{
+						Self->Path->SetNewTrajectory(Positions, Rotations);
+					}
+				}
 			});
 		return true;
 	}

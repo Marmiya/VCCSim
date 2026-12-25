@@ -58,9 +58,7 @@ public:
     void CaptureSegmentationScene();
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SegmentationCamera|Config")
-    UMaterialInterface* SegmentationMaterial = Cast<UMaterialInterface>(
-        StaticLoadObject(UMaterialInterface::StaticClass(), nullptr,
-            TEXT("/VCCSim/Materials/M_Segmentation.M_Segmentation")));
+    UMaterialInterface* SegmentationMaterial = nullptr;
     
     virtual UTextureRenderTarget2D* GetRenderTarget() const override { return RenderTarget; }
 
@@ -73,63 +71,4 @@ public:
 protected:
     virtual void InitializeRenderTargets() override;
     virtual void SetCaptureComponent() const override;
-    void ProcessSegmentationTexture(TFunction<void()> OnComplete);
-    void ProcessSegmentationTextureParam(TFunction<void(const TArray<FColor>&)> OnComplete);
-
-private:
-    TArray<FColor> SegmentationData;
-    bool Dirty = false;
-    
-    template<typename CallbackType>
-    void ProcessSegTextureTemplate(CallbackType&& Callback);
 };
-
-template<typename CallbackType>
-void USegCameraComponent::ProcessSegTextureTemplate(CallbackType&& Callback)
-{
-    if (!RenderTarget) { UE_LOG(LogTemp, Error, TEXT("SegmentationRenderTarget is null!")); return; }
-
-    if (SegmentationData.Num() != Width * Height)
-    {
-        SegmentationData.SetNumUninitialized(Width * Height);
-    }
-
-    struct FReadSurfaceContext
-    {
-        TArray<FColor>* OutData;
-        FIntRect Rect;
-        FReadSurfaceDataFlags Flags;
-    } Context { &SegmentationData, FIntRect(0, 0, Width, Height),
-                FReadSurfaceDataFlags(RCM_UNorm, CubeFace_MAX) };
-
-    auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
-
-    UTextureRenderTarget2D* RT = RenderTarget;
-
-    ENQUEUE_RENDER_COMMAND(ReadSurfaceCommand)(
-        [RT, Context, SharedCallback](FRHICommandListImmediate& RHICmdList)
-        {
-            if (!RT) return;
-
-            FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
-            if (!RTRes) return;
-
-            RHICmdList.ReadSurfaceData(
-                RTRes->GetRenderTargetTexture(),
-                Context.Rect,
-                *Context.OutData,
-                Context.Flags
-            );
-            
-            for (auto& Color : *Context.OutData)
-            {
-                Color.A = 255;
-            }
-
-            if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
-            { (*SharedCallback)(); }
-            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<FColor>&>)
-            { (*SharedCallback)(*Context.OutData); }
-        }
-    );
-}

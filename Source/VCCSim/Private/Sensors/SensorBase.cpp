@@ -57,6 +57,7 @@ UCameraBaseComponent::UCameraBaseComponent()
 	{
 		UE_LOG(LogCameraSensor, Error, TEXT("Failed to create CaptureComponent!"));
 	}
+	ComputeIntrinsics();
 }
 
 void UCameraBaseComponent::SetCaptureComponent() const
@@ -119,6 +120,11 @@ void UCameraBaseComponent::SetEnableSSAA(bool bEnable)
 void UCameraBaseComponent::CopyOrDownsampleColorSRGB(
 	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FColor>& OutData)
 {
+	if (!Mapped || OutW <= 0 || OutH <= 0)
+	{
+		OutData.Reset();
+		return;
+	}
 	OutData.SetNumUninitialized(OutW * OutH);
 	if (SSAA <= 1)
 	{
@@ -157,6 +163,11 @@ void UCameraBaseComponent::CopyOrDownsampleColorSRGB(
 void UCameraBaseComponent::CopyOrDownsampleFloat16Linear(
 	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData)
 {
+	if (!Mapped || OutW <= 0 || OutH <= 0)
+	{
+		OutData.Reset();
+		return;
+	}
 	OutData.SetNumUninitialized(OutW * OutH);
 	if (SSAA <= 1)
 	{
@@ -199,6 +210,11 @@ void UCameraBaseComponent::CopyOrDownsampleFloat16Linear(
 void UCameraBaseComponent::CopyOrDownsampleNormalFloat16(
 	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData)
 {
+	if (!Mapped || OutW <= 0 || OutH <= 0)
+	{
+		OutData.Reset();
+		return;
+	}
 	OutData.SetNumUninitialized(OutW * OutH);
 	if (SSAA <= 1)
 	{
@@ -266,6 +282,23 @@ void UCameraBaseComponent::CopyOrDownsampleNormalFloat16(
 	}
 }
 
+void UCameraBaseComponent::CopyFloat32(
+	const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, TArray<float>& OutData)
+{
+	if (!Mapped || OutW <= 0 || OutH <= 0)
+	{
+		OutData.Reset();
+		return;
+	}
+	OutData.SetNumUninitialized(OutW * OutH);
+	const float* Src = static_cast<const float*>(Mapped);
+	float* Dst = OutData.GetData();
+	for (int32 Row = 0; Row < OutH; ++Row)
+	{
+		FMemory::Memcpy(Dst + Row * OutW, Src + Row * RowPitchInPixels, OutW * sizeof(float));
+	}
+}
+
 void UCameraBaseComponent::WarmupCapture()
 {
 	// Warm-up runs every tick of the per-pose warm-up loop, for every camera. InitializeRenderTargets()
@@ -287,15 +320,16 @@ void UCameraBaseComponent::WarmupCapture()
 
 void UCameraBaseComponent::ComputeIntrinsics()
 {
-	const float HalfFOVRad = FMath::DegreesToRadians(FOV / 2.0f);
-	const float FocalLengthX = Width / (2.0f * FMath::Tan(HalfFOVRad));
-	const float FocalLengthY = Height / (2.0f * FMath::Tan(HalfFOVRad));
-	const float CenterX = Width / 2.0f;
-	const float CenterY = Height / 2.0f;
+	const float ClampedFOV = FMath::Clamp(FOV, 1.0f, 179.0f);
+	const float HalfFOVRad = FMath::DegreesToRadians(ClampedFOV * 0.5f);
+	// UE USceneCaptureComponent2D::FOVAngle is horizontal FOV with square pixels (fx == fy).
+	const float FocalLength = Width / (2.0f * FMath::Tan(HalfFOVRad));
+	const float CenterX = Width * 0.5f;
+	const float CenterY = Height * 0.5f;
 
 	CameraIntrinsics = FMatrix44f(
-		FPlane4f(FocalLengthX, 0.0f, CenterX, 0.0f),
-		FPlane4f(0.0f, FocalLengthY, CenterY, 0.0f),
+		FPlane4f(FocalLength, 0.0f, CenterX, 0.0f),
+		FPlane4f(0.0f, FocalLength, CenterY, 0.0f),
 		FPlane4f(0.0f, 0.0f, 1.0f, 0.0f),
 		FPlane4f(0.0f, 0.0f, 0.0f, 1.0f)
 	);
@@ -325,13 +359,40 @@ UCameraBaseComponent::~UCameraBaseComponent()
 		FTSTicker::GetCoreTicker().RemoveTicker(PollTickerHandle);
 		PollTickerHandle.Reset();
 	}
+
+	// Drain any pending readbacks so callers waiting on completion callbacks never deadlock
+	// if this component is destroyed mid-capture.
+	if (ReadbackState.IsValid() && ReadbackState->InFlight.load() > 0)
+	{
+		TSharedPtr<FReadbackState, ESPMode::ThreadSafe> State = ReadbackState;
+		ENQUEUE_RENDER_COMMAND(VCCSimDrainReadbacksOnDestroy)(
+			[State](FRHICommandListImmediate& RHICmdList)
+			{
+				for (FReadbackState::FEntry& Entry : State->Pending)
+				{
+					if (Entry.OnReady)
+					{
+						Entry.OnReady(nullptr, 0);
+					}
+					State->InFlight.fetch_sub(1);
+				}
+				State->Pending.Reset();
+			});
+	}
 }
 
 void UCameraBaseComponent::EnqueueReadback(
 	TUniqueFunction<void(const void* MappedData, int32 RowPitchInPixels)> OnReady)
 {
-	if (!RenderTarget)
+	FTextureRenderTargetResource* RTRes = RenderTarget
+		? RenderTarget->GameThread_GetRenderTargetResource()
+		: nullptr;
+	if (!RTRes)
 	{
+		if (OnReady)
+		{
+			OnReady(nullptr, 0);
+		}
 		return;
 	}
 	if (!ReadbackState.IsValid())
@@ -340,16 +401,18 @@ void UCameraBaseComponent::EnqueueReadback(
 	}
 	ReadbackState->InFlight.fetch_add(1);
 
-	UTextureRenderTarget2D* RT = RenderTarget;
 	TSharedPtr<FReadbackState, ESPMode::ThreadSafe> State = ReadbackState;
 	ENQUEUE_RENDER_COMMAND(VCCSimEnqueueReadback)(
-		[RT, State, OnReady = MoveTemp(OnReady)](FRHICommandListImmediate& RHICmdList) mutable
+		[RTRes, State, OnReady = MoveTemp(OnReady)](FRHICommandListImmediate& RHICmdList) mutable
 		{
-			FTextureRenderTargetResource* Res = RT->GetRenderTargetResource();
-			FRHITexture* Tex = Res ? Res->GetRenderTargetTexture() : nullptr;
+			FRHITexture* Tex = RTRes->GetRenderTargetTexture();
 			if (!Tex)
 			{
 				State->InFlight.fetch_sub(1);
+				if (OnReady)
+				{
+					OnReady(nullptr, 0);
+				}
 				return;
 			}
 			FReadbackState::FEntry Entry;
@@ -404,11 +467,14 @@ void UCameraBaseComponent::PollReadbacks()
 				{
 					int32 RowPitchInPixels = 0;
 					void* Mapped = Entry.Readback->Lock(RowPitchInPixels);
-					if (Mapped && Entry.OnReady)
+					if (Entry.OnReady)
 					{
 						Entry.OnReady(Mapped, RowPitchInPixels);
 					}
-					Entry.Readback->Unlock();
+					if (Mapped)
+					{
+						Entry.Readback->Unlock();
+					}
 					State->Pending.RemoveAtSwap(i);
 					State->InFlight.fetch_sub(1);
 				}

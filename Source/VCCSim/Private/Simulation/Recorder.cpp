@@ -128,6 +128,7 @@ END_SHADER_PARAMETER_STRUCT()
 ARecorder::ARecorder()
 {
     PrimaryActorTick.bCanEverTick = false;
+    PoseFileLock = MakeShared<FCriticalSection>();
 
     FDateTime Now = FDateTime::Now();
     FString Timestamp = FString::Printf(TEXT("%04d%02d%02d_%02d%02d%02d"),
@@ -140,12 +141,23 @@ ARecorder::ARecorder()
 ARecorder::~ARecorder()
 {
     StopRecording();
+    ShutdownReadbackWorker();
     ShutdownAsyncWriter();
 }
 
 void ARecorder::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
     StopRecording();
+    ShutdownReadbackWorker();
+    ShutdownAsyncWriter();
+    for (auto& Pair : TempRenderTargets)
+    {
+        if (Pair.Value)
+        {
+            Pair.Value->ReleaseResource();
+        }
+    }
+    TempRenderTargets.Empty();
     Super::EndPlay(EndPlayReason);
 }
 
@@ -327,9 +339,22 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
 
     FSceneInterface* Scene = World->Scene;
 
+    struct FCameraRenderEntry
+    {
+        TWeakObjectPtr<UCameraBaseComponent> Camera;
+        FTextureRenderTargetResource* RTResource = nullptr;
+        ESensorType SensorType = ESensorType::RGBCamera;
+        int32 SensorIndex = 0;
+        FIntPoint Resolution = FIntPoint::ZeroValue;
+        float MinRange = 0.0f;
+        float MaxRange = 10000.0f;
+        TWeakObjectPtr<AActor> OwnerActor;
+        FString OwnerActorName;
+    };
+
     struct FCameraGroupData
     {
-        TArray<UCameraBaseComponent*> Cameras;
+        TArray<FCameraRenderEntry> Cameras;
         FVector ViewOrigin;
         FMatrix ViewRotationMatrix;
         FMatrix ProjectionMatrix;
@@ -343,21 +368,47 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
     {
         FCameraGroupData GroupData;
         GroupData.OwnerActor = CameraViewGroup.OwnerActor;
+        UCameraBaseComponent* RepresentativeCamera = nullptr;
 
         for (const auto& CamPair : CameraViewGroup.Cameras)
         {
-            if (CamPair.Value && CamPair.Key)
+            UCameraBaseComponent* Cam = CamPair.Key;
+            if (!CamPair.Value || !IsValid(Cam))
             {
-                GroupData.Cameras.Add(CamPair.Key);
+                continue;
             }
+            UTextureRenderTarget2D* CamRT = Cam->GetRenderTarget();
+            FTextureRenderTargetResource* RTRes = CamRT ? CamRT->GameThread_GetRenderTargetResource() : nullptr;
+            if (!RTRes)
+            {
+                continue;
+            }
+
+            if (!RepresentativeCamera)
+            {
+                RepresentativeCamera = Cam;
+            }
+
+            FCameraRenderEntry Entry;
+            Entry.Camera = Cam;
+            Entry.RTResource = RTRes;
+            Entry.SensorType = Cam->GetSensorType();
+            Entry.SensorIndex = Cam->GetSensorIndex();
+            Entry.Resolution = Cam->GetResolution();
+            if (const UDepthCameraComponent* DepthCam = Cast<UDepthCameraComponent>(Cam))
+            {
+                Entry.MinRange = DepthCam->MinRange;
+                Entry.MaxRange = DepthCam->MaxRange;
+            }
+            Entry.OwnerActor = Cam->GetOwner();
+            Entry.OwnerActorName = Cam->GetOwner() ? Cam->GetOwner()->GetName() : TEXT("UnknownActor");
+            GroupData.Cameras.Add(MoveTemp(Entry));
         }
 
-        if (GroupData.Cameras.Num() == 0)
+        if (GroupData.Cameras.Num() == 0 || !RepresentativeCamera)
         {
             continue;
         }
-
-        UCameraBaseComponent* RepresentativeCamera = GroupData.Cameras[0];
 
         GroupData.ViewOrigin = RepresentativeCamera->GetComponentLocation();
         GroupData.ViewRotationMatrix = FInverseRotationMatrix(
@@ -371,6 +422,10 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
         const float FOVRad = FMath::DegreesToRadians(RepresentativeCamera->FOV);
         const float HalfFOV = FOVRad * 0.5f;
         GroupData.Resolution = RepresentativeCamera->GetResolution();
+        if (GroupData.Resolution.X <= 0 || GroupData.Resolution.Y <= 0)
+        {
+            continue;
+        }
         const float AspectRatio = static_cast<float>(GroupData.Resolution.X) / GroupData.Resolution.Y;
 
         GroupData.ProjectionMatrix = FReversedZPerspectiveMatrix(
@@ -382,17 +437,33 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
         GroupDataArray.Add(MoveTemp(GroupData));
     }
 
+    if (GroupDataArray.Num() == 0)
+    {
+        return;
+    }
+
     TUniquePtr<ISceneRenderBuilder> SceneRenderBuilder = ISceneRenderBuilder::Create(Scene);
     const ERHIFeatureLevel::Type FeatureLevel = Scene->GetFeatureLevel();
+    TArray<TUniquePtr<FSceneViewFamilyContext>> ViewFamilies;
+    ViewFamilies.Reserve(GroupDataArray.Num());
+    TWeakObjectPtr<ARecorder> WeakThis(this);
 
     for (const FCameraGroupData& GroupData : GroupDataArray)
     {
-        UTextureRenderTarget2D* TempRenderTarget = NewObject<UTextureRenderTarget2D>();
-        TempRenderTarget->InitAutoFormat(GroupData.Resolution.X, GroupData.Resolution.Y);
-        TempRenderTarget->UpdateResourceImmediate(true);
-        FTextureRenderTargetResource* TempRTResource = TempRenderTarget->GameThread_GetRenderTargetResource();
+        TObjectPtr<UTextureRenderTarget2D>& CachedRT = TempRenderTargets.FindOrAdd(GroupData.Resolution);
+        if (!IsValid(CachedRT))
+        {
+            CachedRT = NewObject<UTextureRenderTarget2D>(this);
+            CachedRT->InitAutoFormat(GroupData.Resolution.X, GroupData.Resolution.Y);
+            CachedRT->UpdateResourceImmediate(true);
+        }
+        FTextureRenderTargetResource* TempRTResource = CachedRT->GameThread_GetRenderTargetResource();
+        if (!TempRTResource)
+        {
+            continue;
+        }
 
-        FSceneViewFamilyContext* ViewFamily = new FSceneViewFamilyContext(
+        TUniquePtr<FSceneViewFamilyContext> ViewFamily = MakeUnique<FSceneViewFamilyContext>(
             FSceneViewFamily::ConstructionValues(
                 TempRTResource,
                 Scene,
@@ -407,7 +478,7 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
             *ViewFamily, 1.0f));
 
         FSceneViewInitOptions ViewInitOptions;
-        ViewInitOptions.ViewFamily = ViewFamily;
+        ViewInitOptions.ViewFamily = ViewFamily.Get();
         ViewInitOptions.SetViewRectangle(FIntRect(0, 0, GroupData.Resolution.X, GroupData.Resolution.Y));
         ViewInitOptions.ViewOrigin = GroupData.ViewOrigin;
         ViewInitOptions.ViewRotationMatrix = GroupData.ViewRotationMatrix;
@@ -428,10 +499,11 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
         }
         ViewFamily->Views.Add(View);
 
-        FSceneRenderer* SceneRenderer = SceneRenderBuilder->CreateSceneRenderer(ViewFamily);
+        FSceneRenderer* SceneRenderer = SceneRenderBuilder->CreateSceneRenderer(ViewFamily.Get());
+        ViewFamilies.Add(MoveTemp(ViewFamily));
 
         SceneRenderBuilder->AddRenderer(SceneRenderer, TEXT("VCCSimMultiSensorCapture"),
-            [this, GroupData, FeatureLevel, CaptureTime](FRDGBuilder& GraphBuilder, const FSceneRenderFunctionInputs& Inputs)
+            [WeakThis, GroupData, FeatureLevel, CaptureTime](FRDGBuilder& GraphBuilder, const FSceneRenderFunctionInputs& Inputs)
             {
                 if (!Inputs.Renderer)
                 {
@@ -442,12 +514,16 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
 
                 const FSceneTextures& SceneTextures = Inputs.Renderer->GetActiveSceneTextures();
 
-                for (UCameraBaseComponent* Camera : GroupData.Cameras)
+                for (const FCameraRenderEntry& CamEntry : GroupData.Cameras)
                 {
-                    FTextureRenderTargetResource* RTResource = Camera->GetRenderTarget()->GetRenderTargetResource();
+                    FTextureRenderTargetResource* RTResource = CamEntry.RTResource;
+                    if (!RTResource || !RTResource->GetRenderTargetTexture())
+                    {
+                        continue;
+                    }
 
-                    ESensorType SensorType = Camera->GetSensorType();
-                    FString TextureName = FString::Printf(TEXT("CameraRT_%d"), Camera->GetSensorIndex());
+                    ESensorType SensorType = CamEntry.SensorType;
+                    FString TextureName = FString::Printf(TEXT("CameraRT_%d"), CamEntry.SensorIndex);
                     FRDGTextureRef OutputTexture = GraphBuilder.RegisterExternalTexture(
                         CreateRenderTarget(RTResource->GetRenderTargetTexture(), *TextureName));
 
@@ -542,13 +618,13 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
                     }
                     else
                     {
-                        UE_LOG(LogRecorder, Error, TEXT("Unsupported sensor type for camera %d"), Camera->GetSensorIndex());
+                        UE_LOG(LogRecorder, Error, TEXT("Unsupported sensor type for camera %d"), CamEntry.SensorIndex);
                     }
 
                     if (bValidSensorType)
                     {
                         TSharedPtr<FRHIGPUTextureReadback> Readback = MakeShared<FRHIGPUTextureReadback>(
-                            *FString::Printf(TEXT("CameraReadback_%d"), Camera->GetSensorIndex()));
+                            *FString::Printf(TEXT("CameraReadback_%d"), CamEntry.SensorIndex));
 
                         FEnqueueCopyTexturePass* PassParameters = GraphBuilder.AllocParameters<FEnqueueCopyTexturePass>();
                         PassParameters->Texture = OutputTexture;
@@ -557,16 +633,31 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
                             RDG_EVENT_NAME("EnqueueCopyAndEnqueue(%s)", OutputTexture->Name),
                             PassParameters,
                             ERDGPassFlags::Readback,
-                            [this, Readback, OutputTexture, CaptureTime, Camera](FRDGAsyncTask, FRHICommandList& RHICmdList)
+                            [WeakThis, Readback, OutputTexture, CaptureTime, CamEntry](FRDGAsyncTask, FRHICommandList& RHICmdList)
                             {
                                 Readback->EnqueueCopy(RHICmdList, OutputTexture->GetRHI(), FResolveRect());
 
-                                FPendingReadback PendingData;
-                                PendingData.Readback = Readback;
-                                PendingData.CaptureTimestamp = CaptureTime;
-                                PendingData.Camera = Camera;
+                                if (ARecorder* Self = WeakThis.Get())
+                                {
+                                    FPendingReadback PendingData;
+                                    PendingData.Readback = Readback;
+                                    PendingData.CaptureTimestamp = CaptureTime;
+                                    PendingData.Camera = CamEntry.Camera;
+                                    PendingData.SensorType = CamEntry.SensorType;
+                                    PendingData.SensorIndex = CamEntry.SensorIndex;
+                                    PendingData.Resolution = CamEntry.Resolution;
+                                    PendingData.MinRange = CamEntry.MinRange;
+                                    PendingData.MaxRange = CamEntry.MaxRange;
+                                    PendingData.OwnerActor = CamEntry.OwnerActor;
+                                    PendingData.OwnerActorName = CamEntry.OwnerActorName;
+                                    PendingData.Attempts = 0;
 
-                                this->PendingReadbacks.Enqueue(MoveTemp(PendingData));
+                                    Self->PendingReadbacks.Enqueue(MoveTemp(PendingData));
+                                    if (Self->ReadbackWakeEvent)
+                                    {
+                                        Self->ReadbackWakeEvent->Trigger();
+                                    }
+                                }
                             });
                     }
                 }
@@ -580,243 +671,252 @@ void ARecorder::RenderViewGroupsRDG(const double& CaptureTime)
 
 void ARecorder::ProcessPendingReadback(const FPendingReadback& PendingData)
 {
-    UCameraBaseComponent* Camera = PendingData.Camera.Get();
-    if (!Camera)
+    if (!PendingData.Readback.IsValid() || bReadbackWorkerShouldStop.load())
     {
         return;
     }
 
-    TSharedPtr<FRHIGPUTextureReadback> Readback = PendingData.Readback;
+    TWeakObjectPtr<ARecorder> WeakThis(this);
+    FPendingReadback DataCopy = PendingData;
 
-    const double CaptureTime = PendingData.CaptureTimestamp;
-
-    Async(EAsyncExecution::TaskGraph,
-    [Camera, Readback, CaptureTime, this]()
-    {
-        int32 Attempts = 0;
-        while (!Readback->IsReady())
+    // RHI readback IsReady/Lock/Unlock must execute on the RenderThread (never on a worker thread).
+    ENQUEUE_RENDER_COMMAND(VCCSimRecorderReadbackLock)(
+        [WeakThis, DataCopy = MoveTemp(DataCopy)](FRHICommandListImmediate& RHICmdList) mutable
         {
-            FPlatformProcess::YieldThread();
-            Attempts++;
-            if (Attempts > 5000000)
+            ARecorder* Self = WeakThis.Get();
+            if (!Self || Self->bReadbackWorkerShouldStop.load())
             {
-                UE_LOG(LogRecorder, Error, TEXT("Readback timeout for sensor %d"), Camera->GetSensorIndex());
                 return;
             }
-        }
 
-        int32 RowPitchInPixels = 0;
-        const void* PixelData = Readback->Lock(RowPitchInPixels);
-        if (!PixelData)
-        {
-            UE_LOG(LogRecorder, Error, TEXT("Failed to lock readback for sensor %d"), Camera->GetSensorIndex());
-            return;
-        }
-
-        const FIntPoint Resolution = Camera->GetResolution();
-        const int32 NumPixels = Resolution.X * Resolution.Y;
-        const bool bHasPadding = (RowPitchInPixels != Resolution.X);
-
-        FSensorDataPacket Packet;
-        Packet.Type = Camera->GetSensorType();
-        Packet.SensorIndex = Camera->GetSensorIndex();
-        Packet.OwnerActor = Camera->GetOwner();
-        Packet.bValid = true;
-
-        switch (Packet.Type)
-        {
-        case ESensorType::NormalCamera:
+            if (!DataCopy.Readback->IsReady())
             {
-                auto NormalData = MakeShared<FNormalCameraData>();
-                NormalData->Timestamp = CaptureTime;
-                NormalData->Width = Resolution.X;
-                NormalData->Height = Resolution.Y;
-                NormalData->SensorIndex = Packet.SensorIndex;
-                NormalData->Data.SetNumUninitialized(NumPixels);
-                const FFloat16Color* SourceColors = static_cast<const FFloat16Color*>(PixelData);
-
-                if (bHasPadding)
+                if (++DataCopy.Attempts <= 250)
                 {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
-                    {
-                        const FFloat16Color* RowSrc = SourceColors + Row * RowPitchInPixels;
-                        FFloat16Color* RowDst = NormalData->Data.GetData() + Row * Resolution.X;
-                        FMemory::Memcpy(RowDst, RowSrc, Resolution.X * sizeof(FFloat16Color));
-                    }
+                    Self->PendingReadbacks.Enqueue(MoveTemp(DataCopy));
                 }
                 else
                 {
-                    FMemory::Memcpy(NormalData->Data.GetData(), SourceColors, NumPixels * sizeof(FFloat16Color));
+                    UE_LOG(LogRecorder, Error, TEXT("Readback timeout for sensor %d"), DataCopy.SensorIndex);
                 }
-                Packet.Data = NormalData;
-                break;
+                return;
             }
-        case ESensorType::SegmentationCamera:
-            {
-                auto SegData = MakeShared<FSegmentationCameraData>();
-                SegData->Timestamp = CaptureTime;
-                SegData->Width = Resolution.X;
-                SegData->Height = Resolution.Y;
-                SegData->SensorIndex = Packet.SensorIndex;
-                SegData->Data.SetNumUninitialized(NumPixels);
-                const FColor* SourceColors = static_cast<const FColor*>(PixelData);
 
-                if (bHasPadding)
-                {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
-                    {
-                        const FColor* RowSrc = SourceColors + Row * RowPitchInPixels;
-                        FColor* RowDst = SegData->Data.GetData() + Row * Resolution.X;
-                        FMemory::Memcpy(RowDst, RowSrc, Resolution.X * sizeof(FColor));
-                    }
-                }
-                else
-                {
-                    FMemory::Memcpy(SegData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
-                }
-                Packet.Data = SegData;
-                break;
+            int32 RowPitchInPixels = 0;
+            const void* PixelData = DataCopy.Readback->Lock(RowPitchInPixels);
+            if (!PixelData)
+            {
+                UE_LOG(LogRecorder, Error, TEXT("Failed to lock readback for sensor %d"), DataCopy.SensorIndex);
+                return;
             }
-        case ESensorType::MaterialPropertiesCamera:
-            {
-                auto MPData = MakeShared<FMaterialPropertiesCameraData>();
-                MPData->Timestamp = CaptureTime;
-                MPData->Width = Resolution.X;
-                MPData->Height = Resolution.Y;
-                MPData->SensorIndex = Packet.SensorIndex;
-                MPData->Data.SetNumUninitialized(NumPixels);
-                const FColor* SourceColors = static_cast<const FColor*>(PixelData);
 
-                if (bHasPadding)
-                {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
-                    {
-                        const FColor* RowSrc = SourceColors + Row * RowPitchInPixels;
-                        FColor* RowDst = MPData->Data.GetData() + Row * Resolution.X;
-                        FMemory::Memcpy(RowDst, RowSrc, Resolution.X * sizeof(FColor));
-                    }
-                }
-                else
-                {
-                    FMemory::Memcpy(MPData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
-                }
-                Packet.Data = MPData;
-                break;
-            }
-        case ESensorType::BaseColorCamera:
-            {
-                auto BCData = MakeShared<FBaseColorCameraData>();
-                BCData->Timestamp = CaptureTime;
-                BCData->Width = Resolution.X;
-                BCData->Height = Resolution.Y;
-                BCData->SensorIndex = Packet.SensorIndex;
-                BCData->Data.SetNumUninitialized(NumPixels);
-                const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+            const FIntPoint Resolution = DataCopy.Resolution;
+            const int32 NumPixels = Resolution.X * Resolution.Y;
+            const bool bHasPadding = (RowPitchInPixels != Resolution.X);
 
-                if (bHasPadding)
-                {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
-                    {
-                        const FColor* RowSrc = SourceColors + Row * RowPitchInPixels;
-                        FColor* RowDst = BCData->Data.GetData() + Row * Resolution.X;
-                        FMemory::Memcpy(RowDst, RowSrc, Resolution.X * sizeof(FColor));
-                    }
-                }
-                else
-                {
-                    FMemory::Memcpy(BCData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
-                }
-                Packet.Data = BCData;
-                break;
-            }
-        case ESensorType::RGBCamera:
-            {
-                auto RGBData = MakeShared<FRGBCameraData>();
-                RGBData->Timestamp = CaptureTime;
-                RGBData->Width = Resolution.X;
-                RGBData->Height = Resolution.Y;
-                RGBData->SensorIndex = Packet.SensorIndex;
-                RGBData->RGBData.SetNumUninitialized(NumPixels);
-                const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+            FSensorDataPacket Packet;
+            Packet.Type = DataCopy.SensorType;
+            Packet.SensorIndex = DataCopy.SensorIndex;
+            Packet.OwnerActor = DataCopy.OwnerActor.Get();
+            Packet.OwnerActorName = DataCopy.OwnerActorName;
+            Packet.bValid = (Resolution.X > 0 && Resolution.Y > 0);
 
-                if (bHasPadding)
-                {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
-                    {
-                        const FColor* RowSrc = SourceColors + Row * RowPitchInPixels;
-                        FColor* RowDst = RGBData->RGBData.GetData() + Row * Resolution.X;
-                        FMemory::Memcpy(RowDst, RowSrc, Resolution.X * sizeof(FColor));
-                    }
-                }
-                else
-                {
-                    FMemory::Memcpy(RGBData->RGBData.GetData(), SourceColors, NumPixels * sizeof(FColor));
-                }
-                Packet.Data = RGBData;
-                break;
-            }
-        case ESensorType::DepthCamera:
+            if (Packet.bValid)
             {
-                auto DepthData = MakeShared<FDepthCameraData>();
-                DepthData->Timestamp = CaptureTime;
-                DepthData->Width = Resolution.X;
-                DepthData->Height = Resolution.Y;
-                DepthData->SensorIndex = Packet.SensorIndex;
-                if (const UDepthCameraComponent* DepthCam = Cast<UDepthCameraComponent>(Camera))
+                switch (Packet.Type)
                 {
-                    DepthData->MinRange = DepthCam->MinRange;
-                    DepthData->MaxRange = DepthCam->MaxRange;
-                }
-                DepthData->DepthData.SetNumUninitialized(NumPixels);
-                const float* SourceDepth = static_cast<const float*>(PixelData);
-
-                if (bHasPadding)
-                {
-                    for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                case ESensorType::NormalCamera:
                     {
-                        const float* RowSrc = SourceDepth + Row * RowPitchInPixels;
-                        for (int32 Col = 0; Col < Resolution.X; ++Col)
+                        auto NormalData = MakeShared<FNormalCameraData>();
+                        NormalData->Timestamp = DataCopy.CaptureTimestamp;
+                        NormalData->Width = Resolution.X;
+                        NormalData->Height = Resolution.Y;
+                        NormalData->SensorIndex = Packet.SensorIndex;
+                        NormalData->Data.SetNumUninitialized(NumPixels);
+                        const FFloat16Color* SourceColors = static_cast<const FFloat16Color*>(PixelData);
+
+                        if (bHasPadding)
                         {
-                            DepthData->DepthData[Row * Resolution.X + Col] = RowSrc[Col];
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(NormalData->Data.GetData() + Row * Resolution.X,
+                                    SourceColors + Row * RowPitchInPixels, Resolution.X * sizeof(FFloat16Color));
+                            }
                         }
+                        else
+                        {
+                            FMemory::Memcpy(NormalData->Data.GetData(), SourceColors, NumPixels * sizeof(FFloat16Color));
+                        }
+                        Packet.Data = NormalData;
+                        break;
                     }
-                }
-                else
-                {
-                    for (int32 i = 0; i < NumPixels; i++)
+                case ESensorType::SegmentationCamera:
                     {
-                        DepthData->DepthData[i] = SourceDepth[i];
+                        auto SegData = MakeShared<FSegmentationCameraData>();
+                        SegData->Timestamp = DataCopy.CaptureTimestamp;
+                        SegData->Width = Resolution.X;
+                        SegData->Height = Resolution.Y;
+                        SegData->SensorIndex = Packet.SensorIndex;
+                        SegData->Data.SetNumUninitialized(NumPixels);
+                        const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+
+                        if (bHasPadding)
+                        {
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(SegData->Data.GetData() + Row * Resolution.X,
+                                    SourceColors + Row * RowPitchInPixels, Resolution.X * sizeof(FColor));
+                            }
+                        }
+                        else
+                        {
+                            FMemory::Memcpy(SegData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
+                        }
+                        Packet.Data = SegData;
+                        break;
                     }
+                case ESensorType::MaterialPropertiesCamera:
+                    {
+                        auto MPData = MakeShared<FMaterialPropertiesCameraData>();
+                        MPData->Timestamp = DataCopy.CaptureTimestamp;
+                        MPData->Width = Resolution.X;
+                        MPData->Height = Resolution.Y;
+                        MPData->SensorIndex = Packet.SensorIndex;
+                        MPData->Data.SetNumUninitialized(NumPixels);
+                        const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+
+                        if (bHasPadding)
+                        {
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(MPData->Data.GetData() + Row * Resolution.X,
+                                    SourceColors + Row * RowPitchInPixels, Resolution.X * sizeof(FColor));
+                            }
+                        }
+                        else
+                        {
+                            FMemory::Memcpy(MPData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
+                        }
+                        Packet.Data = MPData;
+                        break;
+                    }
+                case ESensorType::BaseColorCamera:
+                    {
+                        auto BCData = MakeShared<FBaseColorCameraData>();
+                        BCData->Timestamp = DataCopy.CaptureTimestamp;
+                        BCData->Width = Resolution.X;
+                        BCData->Height = Resolution.Y;
+                        BCData->SensorIndex = Packet.SensorIndex;
+                        BCData->Data.SetNumUninitialized(NumPixels);
+                        const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+
+                        if (bHasPadding)
+                        {
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(BCData->Data.GetData() + Row * Resolution.X,
+                                    SourceColors + Row * RowPitchInPixels, Resolution.X * sizeof(FColor));
+                            }
+                        }
+                        else
+                        {
+                            FMemory::Memcpy(BCData->Data.GetData(), SourceColors, NumPixels * sizeof(FColor));
+                        }
+                        Packet.Data = BCData;
+                        break;
+                    }
+                case ESensorType::RGBCamera:
+                    {
+                        auto RGBData = MakeShared<FRGBCameraData>();
+                        RGBData->Timestamp = DataCopy.CaptureTimestamp;
+                        RGBData->Width = Resolution.X;
+                        RGBData->Height = Resolution.Y;
+                        RGBData->SensorIndex = Packet.SensorIndex;
+                        RGBData->RGBData.SetNumUninitialized(NumPixels);
+                        const FColor* SourceColors = static_cast<const FColor*>(PixelData);
+
+                        if (bHasPadding)
+                        {
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(RGBData->RGBData.GetData() + Row * Resolution.X,
+                                    SourceColors + Row * RowPitchInPixels, Resolution.X * sizeof(FColor));
+                            }
+                        }
+                        else
+                        {
+                            FMemory::Memcpy(RGBData->RGBData.GetData(), SourceColors, NumPixels * sizeof(FColor));
+                        }
+                        Packet.Data = RGBData;
+                        break;
+                    }
+                case ESensorType::DepthCamera:
+                    {
+                        auto DepthData = MakeShared<FDepthCameraData>();
+                        DepthData->Timestamp = DataCopy.CaptureTimestamp;
+                        DepthData->Width = Resolution.X;
+                        DepthData->Height = Resolution.Y;
+                        DepthData->SensorIndex = Packet.SensorIndex;
+                        DepthData->MinRange = DataCopy.MinRange;
+                        DepthData->MaxRange = DataCopy.MaxRange;
+                        DepthData->DepthData.SetNumUninitialized(NumPixels);
+                        const float* SourceDepth = static_cast<const float*>(PixelData);
+
+                        if (bHasPadding)
+                        {
+                            for (int32 Row = 0; Row < Resolution.Y; ++Row)
+                            {
+                                FMemory::Memcpy(DepthData->DepthData.GetData() + Row * Resolution.X,
+                                    SourceDepth + Row * RowPitchInPixels, Resolution.X * sizeof(float));
+                            }
+                        }
+                        else
+                        {
+                            FMemory::Memcpy(DepthData->DepthData.GetData(), SourceDepth, NumPixels * sizeof(float));
+                        }
+                        Packet.Data = DepthData;
+                        break;
+                    }
+                default:
+                    Packet.bValid = false;
+                    break;
                 }
-                Packet.Data = DepthData;
-                break;
             }
-        default:
-            Packet.bValid = false;
-            break;
-        }
 
-        Readback->Unlock();
+            DataCopy.Readback->Unlock();
 
-        if (Packet.bValid)
-        {
-            bool bHasRPCCallback = false;
+            if (Packet.bValid)
             {
-                FScopeLock Lock(&this->RPCRequestLock);
-                bHasRPCCallback = this->PendingRPCCallbacks.Contains(Camera);
-            }
+                TWeakObjectPtr<UCameraBaseComponent> WeakCam = DataCopy.Camera;
+                AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask,
+                    [WeakThis, WeakCam, Packet = MoveTemp(Packet)]() mutable
+                    {
+                        ARecorder* Recorder = WeakThis.Get();
+                        if (!Recorder || Recorder->bReadbackWorkerShouldStop.load())
+                        {
+                            return;
+                        }
 
-            if (bHasRPCCallback)
-            {
-                this->TriggerRPCCallbacks(Camera, Packet);
-            }
+                        if (UCameraBaseComponent* Cam = WeakCam.Get())
+                        {
+                            bool bHasRPCCallback = false;
+                            {
+                                FScopeLock Lock(&Recorder->RPCRequestLock);
+                                bHasRPCCallback = Recorder->PendingRPCCallbacks.Contains(Cam);
+                            }
+                            if (bHasRPCCallback)
+                            {
+                                Recorder->TriggerRPCCallbacks(Cam, Packet);
+                            }
+                        }
 
-            if (this->bIsRecording && this->FileWriter.IsValid())
-            {
-                this->FileWriter->WriteData(FSensorDataPacket(Packet));
+                        if (Recorder->bIsRecording && Recorder->FileWriter.IsValid())
+                        {
+                            Recorder->FileWriter->WriteData(MoveTemp(Packet));
+                        }
+                    });
             }
-        }
-    });
+        });
 }
 
 void ARecorder::SampleLiDARData(USensorBaseComponent* Sensor)
@@ -828,17 +928,30 @@ void ARecorder::SampleLiDARData(USensorBaseComponent* Sensor)
         return;
     }
 
-    double CaptureTimestamp = LastSensorCaptureTimes[Sensor];
+    const double CaptureTimestamp = LastSensorCaptureTimes.Contains(Sensor) ? LastSensorCaptureTimes[Sensor] : FPlatformTime::Seconds();
+    const int32 SensorIndex = Lidar->GetSensorIndex();
+    AActor* OwnerActor = Lidar->GetOwner();
+    const FString OwnerActorName = OwnerActor ? OwnerActor->GetName() : TEXT("UnknownActor");
+    TWeakObjectPtr<ARecorder> WeakThis(this);
+    TWeakObjectPtr<ULidarComponent> WeakLidar(Lidar);
 
     Async(EAsyncExecution::ThreadPool,
-        [Lidar, CaptureTimestamp, this]()
+        [WeakThis, WeakLidar, CaptureTimestamp, SensorIndex, OwnerActor, OwnerActorName]()
         {
-            TArray<FVector3f> PointCloudData = Lidar->GetPointCloudData();
+            ULidarComponent* ValidLidar = WeakLidar.Get();
+            ARecorder* Self = WeakThis.Get();
+            if (!ValidLidar || !Self)
+            {
+                return;
+            }
+
+            TArray<FVector3f> PointCloudData = ValidLidar->GetPointCloudData();
 
             FSensorDataPacket Packet;
             Packet.Type = ESensorType::Lidar;
-            Packet.SensorIndex = Lidar->GetSensorIndex();
-            Packet.OwnerActor = Lidar->GetOwner();
+            Packet.SensorIndex = SensorIndex;
+            Packet.OwnerActor = OwnerActor;
+            Packet.OwnerActorName = OwnerActorName;
             Packet.bValid = true;
 
             auto LidarData = MakeShared<FLiDARData>();
@@ -847,9 +960,9 @@ void ARecorder::SampleLiDARData(USensorBaseComponent* Sensor)
             LidarData->Data = MoveTemp(PointCloudData);
             Packet.Data = LidarData;
 
-            if (this->FileWriter.IsValid())
+            if (Self->bIsRecording && Self->FileWriter.IsValid())
             {
-                this->FileWriter->WriteData(MoveTemp(Packet));
+                Self->FileWriter->WriteData(MoveTemp(Packet));
             }
         });
 }
@@ -1094,9 +1207,11 @@ void ARecorder::RecordActorPoses(double&& CurrentTime)
 
         FString PoseFilePath = EntryPtr->PoseFilePath;
 
+        TSharedPtr<FCriticalSection> LockPtr = PoseFileLock;
         Async(EAsyncExecution::ThreadPool,
-            [PoseLine, PoseFilePath]()
+            [PoseLine, PoseFilePath, LockPtr]()
             {
+                FScopeLock Lock(LockPtr.Get());
                 FFileHelper::SaveStringToFile(PoseLine, *PoseFilePath,
                     FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
                     &IFileManager::Get(), FILEWRITE_Append);
@@ -1112,9 +1227,13 @@ void ARecorder::InitializeReadbackWorker()
     }
 
     bReadbackWorkerShouldStop.store(false);
+    if (!ReadbackWakeEvent)
+    {
+        ReadbackWakeEvent = FPlatformProcess::GetSynchEventFromPool(/*bIsManualReset=*/false);
+    }
     ReadbackWorker = MakeUnique<FReadbackWorker>(this);
     ReadbackThread.Reset(FRunnableThread::Create(ReadbackWorker.Get(),
-        TEXT("RecorderReadbackWorker"), 0, TPri_Highest));
+        TEXT("RecorderReadbackWorker"), 0, TPri_Normal));
     UE_LOG(LogRecorder, Log, TEXT("Readback worker initialized"));
 }
 
@@ -1125,12 +1244,22 @@ void ARecorder::ShutdownReadbackWorker()
     {
         ReadbackWorker->Stop();
     }
+    if (ReadbackWakeEvent)
+    {
+        ReadbackWakeEvent->Trigger();
+    }
     if (ReadbackThread.IsValid())
     {
         ReadbackThread->WaitForCompletion();
         ReadbackThread.Reset();
     }
     ReadbackWorker.Reset();
+    if (ReadbackWakeEvent)
+    {
+        FPlatformProcess::ReturnSynchEventToPool(ReadbackWakeEvent);
+        ReadbackWakeEvent = nullptr;
+    }
+    PendingReadbacks.Empty();
     UE_LOG(LogRecorder, Log, TEXT("Readback worker shutdown"));
 }
 
@@ -1148,16 +1277,28 @@ uint32 ARecorder::FReadbackWorker::Run()
 {
     while (!bShouldStop.load())
     {
+        bool bDidWork = false;
         FPendingReadback PendingData;
-        while (Owner->PendingReadbacks.Dequeue(PendingData))
+        while (!bShouldStop.load() && Owner->PendingReadbacks.Dequeue(PendingData))
         {
+            bDidWork = true;
             if (!Owner->bReadbackWorkerShouldStop.load())
             {
                 Owner->ProcessPendingReadback(PendingData);
             }
         }
 
-        FPlatformProcess::YieldThread();
+        if (!bShouldStop.load())
+        {
+            if (Owner->ReadbackWakeEvent)
+            {
+                Owner->ReadbackWakeEvent->Wait(bDidWork ? 2 : 5);
+            }
+            else
+            {
+                FPlatformProcess::Sleep(0.002f);
+            }
+        }
     }
     return 0;
 }

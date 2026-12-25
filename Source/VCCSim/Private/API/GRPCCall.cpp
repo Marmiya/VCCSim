@@ -280,6 +280,7 @@ void CameraGetRGBDataCall::ProcessRequest()
             if (Packet.Type != ESensorType::RGBCamera || !Packet.bValid)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Invalid packet type or data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Invalid data"), this);
                 return;
@@ -289,6 +290,7 @@ void CameraGetRGBDataCall::ProcessRequest()
             if (!RGBData)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Failed to cast RGB data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Cast failed"), this);
                 return;
@@ -367,6 +369,7 @@ void CameraGetDepthDataCall::ProcessRequest()
             if (Packet.Type != ESensorType::DepthCamera || !Packet.bValid)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Invalid packet type or data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Invalid data"), this);
                 return;
@@ -376,6 +379,7 @@ void CameraGetDepthDataCall::ProcessRequest()
             if (!DepthData)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Failed to cast depth data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Cast failed"), this);
                 return;
@@ -436,6 +440,8 @@ void CameraGetDepthPointCloudCall::ProcessRequest()
     if (!RCMap_.contains(CameraName))
     {
         UE_LOG(LogGRPCCall, Warning, TEXT("Cannot find depth camera map!"));
+        Status = FINISH;
+        Responder.Finish(Response, grpc::Status(grpc::INVALID_ARGUMENT, "Camera not found"), this);
         return;
     }
 
@@ -443,6 +449,8 @@ void CameraGetDepthPointCloudCall::ProcessRequest()
     if (!DepthCamera)
     {
         UE_LOG(LogGRPCCall, Warning, TEXT("Invalid depth camera reference!"));
+        Status = FINISH;
+        Responder.Finish(Response, grpc::Status(grpc::INTERNAL, "Invalid camera reference"), this);
         return;
     }
 
@@ -527,6 +535,7 @@ void CameraGetSegmentDataCall::ProcessRequest()
             if (Packet.Type != ESensorType::SegmentationCamera || !Packet.bValid)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Invalid packet type or data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Invalid data"), this);
                 return;
@@ -536,6 +545,7 @@ void CameraGetSegmentDataCall::ProcessRequest()
             if (!SegData)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Failed to cast segmentation data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Cast failed"), this);
                 return;
@@ -615,6 +625,7 @@ void CameraGetNormalDataCall::ProcessRequest()
             if (Packet.Type != ESensorType::NormalCamera || !Packet.bValid)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Invalid packet type or data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Invalid data"), this);
                 return;
@@ -624,6 +635,7 @@ void CameraGetNormalDataCall::ProcessRequest()
             if (!NormalData)
             {
                 UE_LOG(LogGRPCCall, Error, TEXT("Failed to cast normal data"));
+                this->Status = FINISH;
                 this->Responder.Finish(this->Response,
                     grpc::Status(grpc::INTERNAL, "Cast failed"), this);
                 return;

@@ -18,8 +18,10 @@
 DEFINE_LOG_CATEGORY_STATIC(LogPointCloud, Log, All);
 
 #include "Editor/Panels/VCCSimPanelPointCloud.h"
+#include "Utils/VCCSimUIHelpers.h"
+#include "Widgets/Input/SButton.h"
 #include "Engine/World.h"
-#include "Engine/Engine.h"
+#include "Editor.h"
 #include "DesktopPlatformModule.h"
 #include "Framework/Application/SlateApplication.h"
 
@@ -44,25 +46,38 @@ void FVCCSimPanelPointCloud::Cleanup()
     {
         PointCloudMgr->ClearVisualization();
     }
-
-    LoadPointCloudButton.Reset();
     VisualizePointCloudButton.Reset();
-    ShowNormalsCheckBox.Reset();
-    ShowColorsCheckBox.Reset();
-    PointCloudStatusText.Reset();
-    PointCloudColorStatusText.Reset();
-    PointCloudNormalStatusText.Reset();
+}
+
+void FVCCSimPanelPointCloud::OnMapChanged()
+{
+    if (PointCloudMgr)
+    {
+        PointCloudMgr->ClearVisualization();
+    }
+    SyncVisualizeButtonStyle();
+}
+
+void FVCCSimPanelPointCloud::SyncVisualizeButtonStyle()
+{
+    if (VisualizePointCloudButton.IsValid())
+    {
+        VisualizePointCloudButton->SetButtonStyle(IsPointCloudVisualized()
+            ? &FVCCSimUIHelpers::GetDangerButtonStyle()
+            : &FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
 }
 
 void FVCCSimPanelPointCloud::UpdateVisualization()
 {
     if (PointCloudMgr && PointCloudMgr->IsLoaded() && PointCloudMgr->IsVisualized())
     {
-        if (UWorld* World = GEditor->GetEditorWorldContext().World())
+        if (UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr)
         {
             PointCloudMgr->ShowVisualization(World, bShowColors, bShowNormals);
         }
     }
+    SyncVisualizeButtonStyle();
 }
 
 FReply FVCCSimPanelPointCloud::OnLoadPointCloudClicked()
@@ -87,6 +102,9 @@ FReply FVCCSimPanelPointCloud::OnLoadPointCloudClicked()
     if (bOpened && OpenedFiles.Num() > 0)
     {
         PointCloudMgr->LoadFromFile(OpenedFiles[0]);
+        bShowColors  = bShowColors && PointCloudMgr->HasColors();
+        bShowNormals = bShowNormals && PointCloudMgr->HasNormals();
+        SyncVisualizeButtonStyle();
     }
 
     return FReply::Handled();
@@ -94,7 +112,7 @@ FReply FVCCSimPanelPointCloud::OnLoadPointCloudClicked()
 
 FReply FVCCSimPanelPointCloud::OnTogglePointCloudVisualizationClicked()
 {
-    if (!PointCloudMgr->IsLoaded())
+    if (!PointCloudMgr || !PointCloudMgr->IsLoaded())
     {
         return FReply::Handled();
     }
@@ -105,18 +123,19 @@ FReply FVCCSimPanelPointCloud::OnTogglePointCloudVisualizationClicked()
     }
     else
     {
-        if (UWorld* World = GEditor->GetEditorWorldContext().World())
+        if (UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr)
         {
             PointCloudMgr->ShowVisualization(World, bShowColors, bShowNormals);
         }
     }
 
+    SyncVisualizeButtonStyle();
     return FReply::Handled();
 }
 
 FReply FVCCSimPanelPointCloud::OnClearPointCloudClicked()
 {
-    if (!PointCloudMgr->IsLoaded())
+    if (!PointCloudMgr || !PointCloudMgr->IsLoaded())
     {
         return FReply::Handled();
     }
@@ -125,6 +144,7 @@ FReply FVCCSimPanelPointCloud::OnClearPointCloudClicked()
     PointCloudMgr->ClearData();
     bShowNormals = false;
     bShowColors = false;
+    SyncVisualizeButtonStyle();
 
     return FReply::Handled();
 }
@@ -132,7 +152,7 @@ FReply FVCCSimPanelPointCloud::OnClearPointCloudClicked()
 void FVCCSimPanelPointCloud::OnShowNormalsChanged(ECheckBoxState NewState)
 {
     bShowNormals = (NewState == ECheckBoxState::Checked);
-    if (PointCloudMgr->IsVisualized())
+    if (PointCloudMgr && PointCloudMgr->IsVisualized())
     {
         PointCloudMgr->UpdateNormalVisibility(bShowNormals && PointCloudMgr->HasNormals());
     }
@@ -141,7 +161,7 @@ void FVCCSimPanelPointCloud::OnShowNormalsChanged(ECheckBoxState NewState)
 void FVCCSimPanelPointCloud::OnShowColorsChanged(ECheckBoxState NewState)
 {
     bShowColors = (NewState == ECheckBoxState::Checked);
-    if (PointCloudMgr->IsVisualized())
+    if (PointCloudMgr && PointCloudMgr->IsVisualized())
     {
         UpdateVisualization();
     }

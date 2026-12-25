@@ -34,6 +34,7 @@ FAsyncFileWriter::FAsyncFileWriter(const FString& InBasePath, bool InBetterVisua
         BasePath = FPaths::ConvertRelativePathToFull(BasePath);
     }
 
+    IOWakeEvent = FPlatformProcess::GetSynchEventFromPool(/*bIsManualReset=*/false);
     IOWorker = MakeUnique<FIOWorker>(this);
     IOThread.Reset(FRunnableThread::Create(IOWorker.Get(),
         TEXT("AsyncFileWriter_IO"), 0, TPri_Normal));
@@ -44,9 +45,21 @@ FAsyncFileWriter::FAsyncFileWriter(const FString& InBasePath, bool InBetterVisua
 FAsyncFileWriter::~FAsyncFileWriter()
 {
     bShouldStop.store(true);
+
+    // Wait for all in-flight compression tasks before stopping IOThread or destroying queue/event,
+    // since compression tasks hold references to CompressedDataQueue and IOWakeEvent.
+    while (PendingCompressionTasks.load() > 0)
+    {
+        FPlatformProcess::Sleep(0.001f);
+    }
+
     if (IOWorker.IsValid())
     {
         IOWorker->Stop();
+    }
+    if (IOWakeEvent)
+    {
+        IOWakeEvent->Trigger();
     }
     if (IOThread.IsValid())
     {
@@ -54,6 +67,11 @@ FAsyncFileWriter::~FAsyncFileWriter()
         IOThread.Reset();
     }
     IOWorker.Reset();
+    if (IOWakeEvent)
+    {
+        FPlatformProcess::ReturnSynchEventToPool(IOWakeEvent);
+        IOWakeEvent = nullptr;
+    }
     UE_LOG(LogAsyncFileWriter, Log, TEXT("AsyncFileWriter destroyed"));
 }
 
@@ -72,12 +90,21 @@ void FAsyncFileWriter::WriteData(FSensorDataPacket&& DataPacket)
         return;
     }
 
+    // Snapshot actor name before dispatching to a worker thread (never dereference raw AActor* off-thread).
+    FString ActorName = DataPacket.OwnerActorName;
+    if (ActorName.IsEmpty())
+    {
+        ActorName = (IsInGameThread() && IsValid(DataPacket.OwnerActor))
+            ? DataPacket.OwnerActor->GetName()
+            : TEXT("UnknownActor");
+    }
+
     PendingCompressionTasks.fetch_add(1);
 
-    AsyncTask(ENamedThreads::AnyThread, [this, DataPacket]()
+    AsyncTask(ENamedThreads::AnyThread, [this, DataPacket = MoveTemp(DataPacket), ActorName = MoveTemp(ActorName)]()
     {
-        MakeUnique<FAsyncTask<FImageCompressionTask>>(DataPacket, BasePath,
-            CompressedDataQueue, bBetterVisuals)->StartSynchronousTask();
+        MakeUnique<FAsyncTask<FImageCompressionTask>>(DataPacket, BasePath, ActorName,
+            CompressedDataQueue, IOWakeEvent, bBetterVisuals)->StartSynchronousTask();
         PendingCompressionTasks.fetch_sub(1);
     });
 }
@@ -86,7 +113,11 @@ void FAsyncFileWriter::Flush()
 {
     while (PendingCompressionTasks.load() > 0 || !CompressedDataQueue.IsEmpty())
     {
-        FPlatformProcess::YieldThread();
+        if (IOWakeEvent && !CompressedDataQueue.IsEmpty())
+        {
+            IOWakeEvent->Trigger();
+        }
+        FPlatformProcess::Sleep(0.001f);
     }
     UE_LOG(LogAsyncFileWriter, Log, TEXT("Flush completed - all tasks finished"));
 }
@@ -96,15 +127,27 @@ uint32 FAsyncFileWriter::FIOWorker::Run()
 {
     while (!bShouldStop.load())
     {
+        bool bDidWork = false;
         TSharedPtr<FCompressedImageData> CompressedData;
         while (Owner->CompressedDataQueue.Dequeue(CompressedData))
         {
+            bDidWork = true;
             if (CompressedData.IsValid())
             {
                 Owner->WriteCompressedDataToFile(*CompressedData);
             }
         }
-        FPlatformProcess::YieldThread();
+        if (!bDidWork && !bShouldStop.load())
+        {
+            if (Owner->IOWakeEvent)
+            {
+                Owner->IOWakeEvent->Wait(5);
+            }
+            else
+            {
+                FPlatformProcess::Sleep(0.002f);
+            }
+        }
     }
 
     TSharedPtr<FCompressedImageData> CompressedData;
@@ -141,7 +184,7 @@ void FAsyncFileWriter::WriteCompressedDataToFile(const FCompressedImageData& Com
 
 void FImageCompressionTask::DoWork()
 {
-    if (!DataPacket.Data.IsValid() || !DataPacket.OwnerActor)
+    if (!DataPacket.Data.IsValid() || OwnerActorName.IsEmpty())
     {
         UE_LOG(LogAsyncFileWriter, Warning,
             TEXT("Invalid data packet in compression task"));
@@ -178,6 +221,18 @@ void FImageCompressionTask::DoWork()
     }
 }
 
+void FImageCompressionTask::EnqueueResult(TSharedPtr<FCompressedImageData> Result)
+{
+    if (Result.IsValid() && Result->CompressedData.Num() > 0)
+    {
+        CompressedDataQueue.Enqueue(MoveTemp(Result));
+        if (WakeEvent)
+        {
+            WakeEvent->Trigger();
+        }
+    }
+}
+
 TSharedPtr<FCompressedImageData> FImageCompressionTask::CreateCompressedResult(
     const FString& SubPath, const FString& Extension, double Timestamp)
 {
@@ -185,7 +240,7 @@ TSharedPtr<FCompressedImageData> FImageCompressionTask::CreateCompressedResult(
     Result->SensorType = DataPacket.Type;
 
     FString FileName = FString::Printf(TEXT("%.6f.%s"), Timestamp, *Extension);
-    Result->FilePath = FPaths::Combine(BasePath, DataPacket.OwnerActor->GetName(), SubPath, FileName);
+    Result->FilePath = FPaths::Combine(BasePath, OwnerActorName, SubPath, FileName);
 
     return Result;
 }
@@ -193,7 +248,7 @@ TSharedPtr<FCompressedImageData> FImageCompressionTask::CreateCompressedResult(
 bool FImageCompressionTask::CompressImageToPNG(
     const TArray<FColor>& ImageData, int32 Width, int32 Height, TArray64<uint8>& OutCompressedData)
 {
-    IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
+    IImageWrapperModule& ImageWrapperModule = FModuleManager::GetModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
 
     FImage Image;
     Image.Init(Width, Height, ERawImageFormat::BGRA8);
@@ -215,7 +270,7 @@ bool FImageCompressionTask::CompressImageToPNG(
 bool FImageCompressionTask::CompressImageToEXR(
     const TArray<FFloat16Color>& ImageData, int32 Width, int32 Height, TArray64<uint8>& OutCompressedData)
 {
-    IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
+    IImageWrapperModule& ImageWrapperModule = FModuleManager::GetModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
 
     FImage Image;
     Image.Init(Width, Height, ERawImageFormat::RGBA16F);
@@ -243,12 +298,12 @@ void FImageCompressionTask::CompressRGBData()
         auto RGBResult =
             CreateCompressedResult(TEXT("RGB"), TEXT("png"), DataPacket.Data->Timestamp);
         CompressImageToPNG(RGBData->RGBData, RGBData->Width, RGBData->Height, RGBResult->CompressedData);
-        CompressedDataQueue.Enqueue(RGBResult);
+        EnqueueResult(MoveTemp(RGBResult));
     }
     else
     {
         UE_LOG(LogAsyncFileWriter, Error, TEXT("No RGB data to compress for actor: %s"),
-            *DataPacket.OwnerActor->GetName());
+            *OwnerActorName);
     }
 }
 
@@ -260,12 +315,12 @@ void FImageCompressionTask::CompressBaseColorData()
     {
         auto Result = CreateCompressedResult(TEXT("BaseColor"), TEXT("png"), DataPacket.Data->Timestamp);
         CompressImageToPNG(BCData->Data, BCData->Width, BCData->Height, Result->CompressedData);
-        CompressedDataQueue.Enqueue(Result);
+        EnqueueResult(MoveTemp(Result));
     }
     else
     {
         UE_LOG(LogAsyncFileWriter, Error, TEXT("No BaseColor data to compress for actor: %s"),
-            *DataPacket.OwnerActor->GetName());
+            *OwnerActorName);
     }
 }
 
@@ -278,12 +333,12 @@ void FImageCompressionTask::CompressMaterialPropertiesData()
     {
         auto Result = CreateCompressedResult(TEXT("MaterialProperties"), TEXT("png"), DataPacket.Data->Timestamp);
         CompressImageToPNG(MPData->Data, MPData->Width, MPData->Height, Result->CompressedData);
-        CompressedDataQueue.Enqueue(Result);
+        EnqueueResult(MoveTemp(Result));
     }
     else
     {
         UE_LOG(LogAsyncFileWriter, Error, TEXT("No MaterialProperties data to compress for actor: %s"),
-            *DataPacket.OwnerActor->GetName());
+            *OwnerActorName);
     }
 }
 
@@ -342,7 +397,7 @@ void FImageCompressionTask::CompressDepthData()
 
         CompressImageToPNG(VisualPixels, DepthData->Width, DepthData->Height,
             DepthResult->CompressedData);
-        CompressedDataQueue.Enqueue(DepthResult);
+        EnqueueResult(MoveTemp(DepthResult));
         return;
     }
 
@@ -351,7 +406,7 @@ void FImageCompressionTask::CompressDepthData()
     auto DepthResult =
         CreateCompressedResult(TEXT("Depth"), TEXT("exr"), DataPacket.Data->Timestamp);
 
-    IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
+    IImageWrapperModule& ImageWrapperModule = FModuleManager::GetModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
 
     FImage DepthImage;
     DepthImage.Init(DepthData->Width, DepthData->Height, ERawImageFormat::R32F);
@@ -365,7 +420,7 @@ void FImageCompressionTask::CompressDepthData()
         }
         ImageWrapperModule.CompressImage(DepthResult->CompressedData,
             EImageFormat::EXR, DepthImage, 100);
-        CompressedDataQueue.Enqueue(DepthResult);
+        EnqueueResult(MoveTemp(DepthResult));
     }
 }
 
@@ -405,7 +460,7 @@ void FImageCompressionTask::CompressNormalData()
 
             CompressImageToPNG(VisualPixels, NormalData->Width, NormalData->Height,
                 Result->CompressedData);
-            CompressedDataQueue.Enqueue(Result);
+            EnqueueResult(MoveTemp(Result));
             return;
         }
 
@@ -413,12 +468,12 @@ void FImageCompressionTask::CompressNormalData()
             CreateCompressedResult(TEXT("Normal"), TEXT("exr"), DataPacket.Data->Timestamp);
         CompressImageToEXR(NormalData->Data, NormalData->Width,
             NormalData->Height, Result->CompressedData);
-        CompressedDataQueue.Enqueue(Result);
+        EnqueueResult(MoveTemp(Result));
     }
     else
     {
         UE_LOG(LogAsyncFileWriter, Error, TEXT("No Normal data to compress for actor: %s"),
-            *DataPacket.OwnerActor->GetName());
+            *OwnerActorName);
     }
 }
 
@@ -431,12 +486,12 @@ void FImageCompressionTask::CompressSegmentationData()
         auto Result =
             CreateCompressedResult(TEXT("Segmentation"), TEXT("png"), DataPacket.Data->Timestamp);
         CompressImageToPNG(SegData->Data, SegData->Width, SegData->Height, Result->CompressedData);
-        CompressedDataQueue.Enqueue(Result);
+        EnqueueResult(MoveTemp(Result));
     }
     else
     {
         UE_LOG(LogAsyncFileWriter, Error, TEXT("No Segmentation data to compress for actor: %s"),
-            *DataPacket.OwnerActor->GetName());
+            *OwnerActorName);
     }
 }
 
@@ -474,5 +529,5 @@ void FImageCompressionTask::CompressLidarData()
     UTF8Data.Append(reinterpret_cast<const uint8*>(UTF8String.Get()), UTF8String.Length());
 
     Result->CompressedData = MoveTemp(UTF8Data);
-    CompressedDataQueue.Enqueue(Result);
+    EnqueueResult(MoveTemp(Result));
 }

@@ -102,7 +102,7 @@ public:
 
         FBox SurveyRegion = FBox(ForceInit);
 
-        UWorld* World;
+        UWorld* World = nullptr;
 
         float Margin = 500.0f;
         float StartHeight = 200.0f;

@@ -40,11 +40,7 @@ public class VCCSim : ModuleRules
                 "LevelSequence",
                 "MovieScene",
                 "EnhancedInput",
-                "ChaosVehicles",
                 "PhysicsCore",
-                "Niagara",
-                "NiagaraCore",
-                "NiagaraShader",
                 "AssetRegistry",
                 "Projects",
                 "Json"

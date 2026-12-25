@@ -42,6 +42,7 @@ void URGBCameraComponent::Configure(const FSensorConfig& Config)
 
 void URGBCameraComponent::SetIgnoreLidar(UInsMeshHolder* MeshHolder)
 {
+    if (!CaptureComponent || !MeshHolder) return;
     CaptureComponent->HideComponent(MeshHolder->GetInstancedMeshComponent());
     CaptureComponent->HideComponent(MeshHolder->GetInstancedMeshComponentColor());
 }
@@ -72,70 +73,68 @@ void URGBCameraComponent::SetCaptureComponent() const
 void URGBCameraComponent::InitializeRenderTargets()
 {
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-
-    RenderTarget->InitCustomFormat(Width, Height, PF_B8G8R8A8, false);
-    
-    RenderTarget->bForceLinearGamma = false; 
+    RenderTarget->bForceLinearGamma = false;
     RenderTarget->SRGB = true;
     RenderTarget->TargetGamma = 0.0f;
-    
-    RenderTarget->RenderTargetFormat = RTF_RGBA8;
+    RenderTarget->RenderTargetFormat = RTF_RGBA8_SRGB;
     RenderTarget->bGPUSharedFlag = true;
     RenderTarget->bAutoGenerateMips = false;
-
-    RenderTarget->UpdateResource();
+    RenderTarget->InitCustomFormat(Width, Height, PF_B8G8R8A8, false);
 }
 
 void URGBCameraComponent::CaptureRGBScene()
-{    
-    if (!CheckComponentAndRenderTarget())
+{
+    RunOnGameThread(this, [](URGBCameraComponent* Self)
     {
-        UE_LOG(LogCameraSensor, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
-
-    if (IsInGameThread())
-    {
-        CaptureComponent->CaptureSceneDeferred();
-    }
-    else
-    {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        if (!Self->CheckComponentAndRenderTarget())
         {
-            CaptureComponent->CaptureSceneDeferred();
-        });
-    }
+            UE_LOG(LogCameraSensor, Warning,
+                TEXT("Component or RenderTarget not valid! Try to initialize them."));
+            Self->InitializeRenderTargets();
+            Self->SetCaptureComponent();
+        }
+        if (Self->CaptureComponent)
+        {
+            Self->CaptureComponent->CaptureSceneDeferred();
+        }
+    });
 }
 
 void URGBCameraComponent::AsyncGetRGBImageData(
     TFunction<void(const TArray<FColor>&)> Callback)
 {
-    if (!CheckComponentAndRenderTarget())
-    {
-        UE_LOG(LogCameraSensor, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<FColor>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](URGBCameraComponent* Self)
+        {
+            if (!Self->CheckComponentAndRenderTarget())
+            {
+                UE_LOG(LogCameraSensor, Warning,
+                    TEXT("Component or RenderTarget not valid! Try to initialize them."));
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
+            }
 
-    CaptureRGBScene();
+            if (!Self->CaptureComponent)
+            {
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FColor>());
+                return;
+            }
 
-    ProcessRGBTextureParam([Callback](const TArray<FColor>& CombinedData)
-    {
-        Callback(CombinedData);
-    });
-}
+            Self->CaptureComponent->CaptureScene();
 
-
-void URGBCameraComponent::ProcessRGBTexture(TFunction<void()> OnComplete)
-{
-    ProcessRGBTextureTemplate(std::move(OnComplete));
-}
-
-void URGBCameraComponent::ProcessRGBTextureParam(
-TFunction<void(const TArray<FColor>&)> OnComplete)
-{
-    ProcessRGBTextureTemplate(std::move(OnComplete));
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            Self->EnqueueReadback(
+                [W, H, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<FColor> Data;
+                    UCameraBaseComponent::CopyOrDownsampleColorSRGB(Mapped, RowPitchInPixels, W, H, 1, Data);
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
+                });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FColor>());
+        });
 }

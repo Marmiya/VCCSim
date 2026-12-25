@@ -39,6 +39,36 @@ DEFINE_LOG_CATEGORY_STATIC(LogImageCaptureService, Log, All);
 
 namespace
 {
+    // RAII token that increments JobNum on creation and guarantees decrement on either explicit
+    // Release() or destruction (even if an async camera callback is dropped), preventing drain deadlocks.
+    struct FCaptureJobToken
+    {
+        TSharedPtr<std::atomic<int32>> JobNum;
+
+        explicit FCaptureJobToken(TSharedPtr<std::atomic<int32>> InJobNum)
+            : JobNum(MoveTemp(InJobNum))
+        {
+            if (JobNum.IsValid())
+            {
+                JobNum->fetch_add(1);
+            }
+        }
+
+        ~FCaptureJobToken()
+        {
+            Release();
+        }
+
+        void Release()
+        {
+            if (JobNum.IsValid())
+            {
+                JobNum->fetch_sub(1);
+                JobNum.Reset();
+            }
+        }
+    };
+
     // Each modality is written into its own "<Channel>/" subfolder of the capture directory; the
     // async save tasks do not create directories, so this ensures the subfolder exists first.
     FString EnsureChannelDir(const FString& Base, const TCHAR* Channel)
@@ -63,6 +93,68 @@ namespace
             int32 Idx = C->GetSensorIndex();
             if (Idx < 0) Idx = i;
             Out.Emplace(FString::Printf(TEXT("%s/%s_Cam%02d"), Prefix, Prefix, Idx), FString(Ext));
+        }
+    }
+
+    // Unified async save dispatch for all SceneCapture-based camera channels.
+    // Guarantees: (1) JobNum cannot leak even on dropped readbacks via FCaptureJobToken,
+    // (2) SaveJobNum is incremented BEFORE JobNum is decremented so GetInFlightCount() never dips to 0,
+    // (3) zero redundant copy into the ThreadPool save task (uses rvalue-ref MoveTemp).
+    template<typename TComp, typename TPixel, typename TSaveTask, typename TAsyncTriggerFn, typename TTransformFn>
+    void DispatchChannelCapture(
+        AFlashPawn* Pawn,
+        int32 PoseIndex,
+        const FString& InSaveDirectory,
+        const TCHAR* ChannelDir,
+        const TCHAR* FilePrefix,
+        const TCHAR* FileExt,
+        const TSharedPtr<std::atomic<int32>>& JobNum,
+        const TSharedPtr<std::atomic<int32>>& SaveJobNum,
+        bool& bAnyCaptured,
+        TAsyncTriggerFn&& TriggerAsyncReadback,
+        TTransformFn&& TransformPixels)
+    {
+        TArray<TComp*> Cameras;
+        Pawn->GetComponents<TComp>(Cameras);
+
+        for (int32 i = 0; i < Cameras.Num(); ++i)
+        {
+            TComp* Camera = Cameras[i];
+            if (!Camera) continue;
+
+            int32 CameraIndex = Camera->GetSensorIndex();
+            if (CameraIndex < 0) CameraIndex = i;
+
+            const FString Filename = EnsureChannelDir(InSaveDirectory, ChannelDir) /
+                FString::Printf(TEXT("%s_Cam%02d_Pose%03d.%s"), FilePrefix, CameraIndex, PoseIndex, FileExt);
+            const FIntPoint Size(Camera->GetImageSize().first, Camera->GetImageSize().second);
+
+            TSharedPtr<FCaptureJobToken> Token = MakeShared<FCaptureJobToken>(JobNum);
+            TriggerAsyncReadback(Camera,
+                [Filename, Size, Token, SaveJobNum, TransformPixels](const TArray<TPixel>& ImageData)
+                {
+                    if (ImageData.IsEmpty())
+                    {
+                        UE_LOG(LogImageCaptureService, Warning,
+                            TEXT("Empty readback data; skipping save for %s"), *Filename);
+                        Token->Release();
+                        return;
+                    }
+
+                    TArray<TPixel> Prepared = TransformPixels(ImageData);
+
+                    // Overlap SaveJobNum++ BEFORE JobNum-- so GetInFlightCount() never transiently reads 0.
+                    SaveJobNum->fetch_add(1);
+                    Token->Release();
+
+                    Async(EAsyncExecution::ThreadPool,
+                        [Prepared = MoveTemp(Prepared), Size, Filename, SaveJobNum]() mutable
+                        {
+                            TSaveTask(MoveTemp(Prepared), Size, Filename).DoWork();
+                            SaveJobNum->fetch_sub(1);
+                        });
+                });
+            bAnyCaptured = true;
         }
     }
 }
@@ -154,41 +246,18 @@ void FImageCaptureService::SaveRGB(AFlashPawn* SelectedFlashPawn, int32 PoseInde
 
     if (SelectionManagerPin->ShouldUseRGBCameraClass())
     {
-        TArray<URGBCameraComponent*> RGBCameras;
-        SelectedFlashPawn->GetComponents<URGBCameraComponent>(RGBCameras);
-        *JobNum += RGBCameras.Num();
-
-        for (int32 i = 0; i < RGBCameras.Num(); ++i)
-        {
-            URGBCameraComponent* Camera = RGBCameras[i];
-            if (Camera)
+        DispatchChannelCapture<URGBCameraComponent, FColor, FAsyncImageSaveTask>(
+            SelectedFlashPawn, PoseIndex, InSaveDirectory,
+            TEXT("RGB"), TEXT("RGB"), TEXT("png"),
+            JobNum, SaveJobNum, bAnyCaptured,
+            [](URGBCameraComponent* Cam, TFunction<void(const TArray<FColor>&)> Cb) { Cam->AsyncGetRGBImageData(MoveTemp(Cb)); },
+            [](const TArray<FColor>& In)
             {
-                int32 CameraIndex = Camera->GetSensorIndex();
-                if (CameraIndex < 0) CameraIndex = i;
-
-                FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("RGB")) / FString::Printf(TEXT("RGB_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
-                FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-                Camera->AsyncGetRGBImageData(
-                    [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FColor>& ImageData)
-                    {
-                        TArray<FColor> DataCopy = ImageData;
-                        *JobNum -= 1;
-                        (*SaveJobNum)++;
-                        Async(EAsyncExecution::ThreadPool,
-                            [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                            {
-                                FAsyncImageSaveTask(DataCopy, Size, Filename).DoWork();
-                                (*SaveJobNum)--;
-                            });
-                    });
-                bAnyCaptured = true;
-            }
-            else
-            {
-                *JobNum -= 1;
-            }
-        }
+                // SCS_FinalColorLDR writes inverted opacity into alpha (0 on opaque geometry); force opaque PNG.
+                TArray<FColor> Out = In;
+                for (FColor& Px : Out) { Px.A = 255; }
+                return Out;
+            });
     }
     else
     {
@@ -198,322 +267,107 @@ void FImageCaptureService::SaveRGB(AFlashPawn* SelectedFlashPawn, int32 PoseInde
 
 void FImageCaptureService::SaveDepth(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UDepthCameraComponent*> DepthCameras;
-    SelectedFlashPawn->GetComponents<UDepthCameraComponent>(DepthCameras);
-    *JobNum += DepthCameras.Num();
-
-    for (int32 i = 0; i < DepthCameras.Num(); ++i)
-    {
-        UDepthCameraComponent* Camera = DepthCameras[i];
-        if (Camera)
+    DispatchChannelCapture<UDepthCameraComponent, float, FAsyncDepthEXRSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("Depth"), TEXT("Depth"), TEXT("exr"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UDepthCameraComponent* Cam, TFunction<void(const TArray<float>&)> Cb) { Cam->AsyncGetDepthImageData(MoveTemp(Cb)); },
+        [](const TArray<float>& In)
         {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString DepthFilename = EnsureChannelDir(InSaveDirectory, TEXT("Depth")) / FString::Printf(TEXT("Depth_Cam%02d_Pose%03d.exr"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetDepthImageData(
-                [DepthFilename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<float>& ImageData)
-                {
-                    // UE scene depth is centimetres; the EXR depth contract (read_depth) is metres.
-                    TArray<float> DepthMeters;
-                    DepthMeters.SetNum(ImageData.Num());
-                    for (int32 idx = 0; idx < ImageData.Num(); ++idx)
-                    {
-                        DepthMeters[idx] = ImageData[idx] * 0.01f;
-                    }
-
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DepthMeters = MoveTemp(DepthMeters), Size, DepthFilename, SaveJobNum]()
-                        {
-                            FAsyncDepthEXRSaveTask(DepthMeters, Size, DepthFilename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+            // UE scene depth is centimetres; the EXR depth contract (read_depth) is metres.
+            TArray<float> DepthMeters;
+            DepthMeters.SetNumUninitialized(In.Num());
+            for (int32 idx = 0; idx < In.Num(); ++idx)
+            {
+                DepthMeters[idx] = In[idx] * 0.01f;
+            }
+            return DepthMeters;
+        });
 }
 
 void FImageCaptureService::SaveSeg(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<USegCameraComponent*> SegmentationCameras;
-    SelectedFlashPawn->GetComponents<USegCameraComponent>(SegmentationCameras);
-    *JobNum += SegmentationCameras.Num();
-
-    for (int32 i = 0; i < SegmentationCameras.Num(); ++i)
-    {
-        USegCameraComponent* Camera = SegmentationCameras[i];
-        if (Camera)
+    DispatchChannelCapture<USegCameraComponent, FColor, FAsyncImageSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("Seg"), TEXT("Seg"), TEXT("png"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](USegCameraComponent* Cam, TFunction<void(const TArray<FColor>&)> Cb) { Cam->AsyncGetSegmentationImageData(MoveTemp(Cb)); },
+        [](const TArray<FColor>& In)
         {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("Seg")) / FString::Printf(TEXT("Seg_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetSegmentationImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](TArray<FColor> ImageData)
-                {
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [ImageData = MoveTemp(ImageData), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncImageSaveTask(ImageData, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+            TArray<FColor> Out = In;
+            for (FColor& Px : Out) { Px.A = 255; }
+            return Out;
+        });
 }
 
 void FImageCaptureService::SaveNormal(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UNormalCameraComponent*> NormalCameras;
-    SelectedFlashPawn->GetComponents<UNormalCameraComponent>(NormalCameras);
-    *JobNum += NormalCameras.Num();
-
-    for (int32 i = 0; i < NormalCameras.Num(); ++i)
-    {
-        UNormalCameraComponent* Camera = NormalCameras[i];
-        if (Camera)
-        {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString NormalEXRFilename = EnsureChannelDir(InSaveDirectory, TEXT("Normal")) / FString::Printf(TEXT("Normal_Cam%02d_Pose%03d.exr"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-            
-            Camera->AsyncGetNormalImageData(
-                [NormalEXRFilename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FFloat16Color>& NormalData)
-                {
-                    TArray<FFloat16Color> DataCopy = NormalData;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, NormalEXRFilename, SaveJobNum]()
-                        {
-                            FAsyncEXRSaveTask(DataCopy, Size, NormalEXRFilename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+    DispatchChannelCapture<UNormalCameraComponent, FFloat16Color, FAsyncEXRSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("Normal"), TEXT("Normal"), TEXT("exr"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UNormalCameraComponent* Cam, TFunction<void(const TArray<FFloat16Color>&)> Cb) { Cam->AsyncGetNormalImageData(MoveTemp(Cb)); },
+        [](const TArray<FFloat16Color>& In) { return In; });
 }
 
 void FImageCaptureService::SaveRGBLinear(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<URGBLinearCameraComponent*> RGBLinearCameras;
-    SelectedFlashPawn->GetComponents<URGBLinearCameraComponent>(RGBLinearCameras);
-    *JobNum += RGBLinearCameras.Num();
-
-    for (int32 i = 0; i < RGBLinearCameras.Num(); ++i)
-    {
-        URGBLinearCameraComponent* Camera = RGBLinearCameras[i];
-        if (Camera)
-        {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("RGBLinear")) / FString::Printf(TEXT("RGBLinear_Cam%02d_Pose%03d.exr"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetRGBLinearImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FFloat16Color>& ImageData)
-                {
-                    TArray<FFloat16Color> DataCopy = ImageData;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncEXRSaveTask(DataCopy, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+    DispatchChannelCapture<URGBLinearCameraComponent, FFloat16Color, FAsyncEXRSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("RGBLinear"), TEXT("RGBLinear"), TEXT("exr"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](URGBLinearCameraComponent* Cam, TFunction<void(const TArray<FFloat16Color>&)> Cb) { Cam->AsyncGetRGBLinearImageData(MoveTemp(Cb)); },
+        [](const TArray<FFloat16Color>& In) { return In; });
 }
 
 void FImageCaptureService::SaveBaseColorLinear(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UBaseColorLinearCameraComponent*> BaseColorLinearCameras;
-    SelectedFlashPawn->GetComponents<UBaseColorLinearCameraComponent>(BaseColorLinearCameras);
-    *JobNum += BaseColorLinearCameras.Num();
-
-    for (int32 i = 0; i < BaseColorLinearCameras.Num(); ++i)
-    {
-        UBaseColorLinearCameraComponent* Camera = BaseColorLinearCameras[i];
-        if (Camera)
-        {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("BaseColorLinear")) / FString::Printf(TEXT("BaseColorLinear_Cam%02d_Pose%03d.exr"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetBaseColorLinearImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FFloat16Color>& ImageData)
-                {
-                    TArray<FFloat16Color> DataCopy = ImageData;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncEXRSaveTask(DataCopy, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+    DispatchChannelCapture<UBaseColorLinearCameraComponent, FFloat16Color, FAsyncEXRSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("BaseColorLinear"), TEXT("BaseColorLinear"), TEXT("exr"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UBaseColorLinearCameraComponent* Cam, TFunction<void(const TArray<FFloat16Color>&)> Cb) { Cam->AsyncGetBaseColorLinearImageData(MoveTemp(Cb)); },
+        [](const TArray<FFloat16Color>& In) { return In; });
 }
 
 void FImageCaptureService::SaveBaseColor(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UBaseColorCameraComponent*> Cameras;
-    SelectedFlashPawn->GetComponents<UBaseColorCameraComponent>(Cameras);
-    *JobNum += Cameras.Num();
-
-    for (int32 i = 0; i < Cameras.Num(); ++i)
-    {
-        UBaseColorCameraComponent* Camera = Cameras[i];
-        if (Camera)
+    DispatchChannelCapture<UBaseColorCameraComponent, FColor, FAsyncImageSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("BaseColor"), TEXT("BaseColor"), TEXT("png"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UBaseColorCameraComponent* Cam, TFunction<void(const TArray<FColor>&)> Cb) { Cam->AsyncGetBaseColorImageData(MoveTemp(Cb)); },
+        [](const TArray<FColor>& In)
         {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("BaseColor")) / FString::Printf(TEXT("BaseColor_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetBaseColorImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FColor>& ImageData)
-                {
-                    TArray<FColor> DataCopy = ImageData;
-                    for (FColor& Pixel : DataCopy) Pixel.A = 255;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncImageSaveTask(DataCopy, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+            TArray<FColor> Out = In;
+            for (FColor& Px : Out) { Px.A = 255; }
+            return Out;
+        });
 }
 
 void FImageCaptureService::SaveMaterialProperties(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UMaterialPropertiesCameraComponent*> Cameras;
-    SelectedFlashPawn->GetComponents<UMaterialPropertiesCameraComponent>(Cameras);
-    *JobNum += Cameras.Num();
-
-    for (int32 i = 0; i < Cameras.Num(); ++i)
-    {
-        UMaterialPropertiesCameraComponent* Camera = Cameras[i];
-        if (Camera)
-        {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("MatProps")) / FString::Printf(TEXT("MatProps_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetMaterialPropertiesImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FFloat16Color>& ImageData)
-                {
-                    TArray<FFloat16Color> DataCopy = ImageData;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncMatProps16SaveTask(DataCopy, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+    DispatchChannelCapture<UMaterialPropertiesCameraComponent, FFloat16Color, FAsyncMatProps16SaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("MatProps"), TEXT("MatProps"), TEXT("png"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UMaterialPropertiesCameraComponent* Cam, TFunction<void(const TArray<FFloat16Color>&)> Cb) { Cam->AsyncGetMaterialPropertiesImageData(MoveTemp(Cb)); },
+        [](const TArray<FFloat16Color>& In) { return In; });
 }
 
 void FImageCaptureService::SaveShading(AFlashPawn* SelectedFlashPawn, int32 PoseIndex, const FString& InSaveDirectory, bool& bAnyCaptured)
 {
-    TArray<UShadingCameraComponent*> ShadingCameras;
-    SelectedFlashPawn->GetComponents<UShadingCameraComponent>(ShadingCameras);
-    *JobNum += ShadingCameras.Num();
-
-    for (int32 i = 0; i < ShadingCameras.Num(); ++i)
-    {
-        UShadingCameraComponent* Camera = ShadingCameras[i];
-        if (Camera)
+    DispatchChannelCapture<UShadingCameraComponent, FColor, FAsyncImageSaveTask>(
+        SelectedFlashPawn, PoseIndex, InSaveDirectory,
+        TEXT("Shading"), TEXT("Shading"), TEXT("png"),
+        JobNum, SaveJobNum, bAnyCaptured,
+        [](UShadingCameraComponent* Cam, TFunction<void(const TArray<FColor>&)> Cb) { Cam->AsyncGetShadingImageData(MoveTemp(Cb)); },
+        [](const TArray<FColor>& In)
         {
-            int32 CameraIndex = Camera->GetSensorIndex();
-            if (CameraIndex < 0) CameraIndex = i;
-
-            FString Filename = EnsureChannelDir(InSaveDirectory, TEXT("Shading")) / FString::Printf(TEXT("Shading_Cam%02d_Pose%03d.png"), CameraIndex, PoseIndex);
-            FIntPoint Size = {Camera->GetImageSize().first, Camera->GetImageSize().second};
-
-            Camera->AsyncGetShadingImageData(
-                [Filename, Size, JobNum = this->JobNum, SaveJobNum = this->SaveJobNum](const TArray<FColor>& ImageData)
-                {
-                    TArray<FColor> DataCopy = ImageData;
-                    for (FColor& Pixel : DataCopy) Pixel.A = 255;
-                    *JobNum -= 1;
-                    (*SaveJobNum)++;
-                    Async(EAsyncExecution::ThreadPool,
-                        [DataCopy = MoveTemp(DataCopy), Size, Filename, SaveJobNum]()
-                        {
-                            FAsyncImageSaveTask(DataCopy, Size, Filename).DoWork();
-                            (*SaveJobNum)--;
-                        });
-                });
-            bAnyCaptured = true;
-        }
-        else
-        {
-            *JobNum -= 1;
-        }
-    }
+            TArray<FColor> Out = In;
+            for (FColor& Px : Out) { Px.A = 255; }
+            return Out;
+        });
 }
 
 // ============================================================================
@@ -536,6 +390,8 @@ FEditorViewportClient* FImageCaptureService::FindPerspectiveViewportClient()
 void FImageCaptureService::BeginViewportCaptureSession(AFlashPawn* Pawn)
 {
     bViewportSizeFixed = false;
+    bSavedViewportCamera = false;
+    CurrentFixedViewportSize = FIntPoint::ZeroValue;
 
     TSharedPtr<FVCCSimPanelSelection> SelectionManagerPin = SelectionManager.Pin();
     if (!SelectionManagerPin.IsValid()
@@ -553,8 +409,15 @@ void FImageCaptureService::BeginViewportCaptureSession(AFlashPawn* Pawn)
     FEditorViewportClient* VC = FindPerspectiveViewportClient();
     if (!VC || !VC->Viewport) return;
 
+    // Preserve the user's editor viewport camera transform & FOV so EndViewportCaptureSession restores it.
+    SavedViewLocation = VC->GetViewLocation();
+    SavedViewRotation = VC->GetViewRotation();
+    SavedViewFOV = VC->ViewFOV;
+    bSavedViewportCamera = true;
+
     const std::pair<int32, int32> Size = RGBCameras[0]->GetImageSize();
     static_cast<FSceneViewport*>(VC->Viewport)->SetFixedViewportSize(Size.first, Size.second);
+    CurrentFixedViewportSize = FIntPoint(Size.first, Size.second);
 
     // The camera teleports between poses, so the motion-blur post-process would smear each
     // captured frame along that jump. Disable it for the session (restored in End...).
@@ -568,15 +431,28 @@ void FImageCaptureService::BeginViewportCaptureSession(AFlashPawn* Pawn)
 
 void FImageCaptureService::EndViewportCaptureSession()
 {
-    if (!bViewportSizeFixed) return;
-    bViewportSizeFixed = false;
+    if (!bViewportSizeFixed && !bSavedViewportCamera) return;
 
     FEditorViewportClient* VC = FindPerspectiveViewportClient();
     if (VC && VC->Viewport)
     {
-        static_cast<FSceneViewport*>(VC->Viewport)->SetFixedViewportSize(0, 0);
-        VC->EngineShowFlags.SetMotionBlur(bSavedMotionBlur);
+        if (bViewportSizeFixed)
+        {
+            static_cast<FSceneViewport*>(VC->Viewport)->SetFixedViewportSize(0, 0);
+            VC->EngineShowFlags.SetMotionBlur(bSavedMotionBlur);
+        }
+        if (bSavedViewportCamera)
+        {
+            VC->SetViewLocation(SavedViewLocation);
+            VC->SetViewRotation(SavedViewRotation);
+            VC->ViewFOV = SavedViewFOV;
+        }
+        VC->Invalidate();
     }
+
+    bViewportSizeFixed = false;
+    bSavedViewportCamera = false;
+    CurrentFixedViewportSize = FIntPoint::ZeroValue;
 }
 
 void FImageCaptureService::CaptureRGBFromViewport(
@@ -597,6 +473,14 @@ void FImageCaptureService::CaptureRGBFromViewport(
         URGBCameraComponent* Camera = RGBCameras[i];
         if (!Camera) continue;
 
+        // If multiple RGB cameras have different resolutions, resize the fixed viewport per camera.
+        const FIntPoint CamSize(Camera->GetImageSize().first, Camera->GetImageSize().second);
+        if (bViewportSizeFixed && CamSize.X > 0 && CamSize.Y > 0 && CamSize != CurrentFixedViewportSize)
+        {
+            static_cast<FSceneViewport*>(VC->Viewport)->SetFixedViewportSize(CamSize.X, CamSize.Y);
+            CurrentFixedViewportSize = CamSize;
+        }
+
         int32 CameraIndex = Camera->GetSensorIndex();
         if (CameraIndex < 0) CameraIndex = i;
 
@@ -610,9 +494,7 @@ void FImageCaptureService::CaptureRGBFromViewport(
 
         // Warm-up: the camera just jumped to this pose, but the viewport renders with temporal occlusion
         // culling (HZB built from the PREVIOUS frame's depth), Lumen and streaming — all of which need a
-        // few frames to converge. The first frame after a jump culls parts of buildings using the old
-        // pose's depth, so they go missing (and appear the next pose). Draw throwaway frames first so the
-        // occlusion / Lumen / streaming state settles to this pose, then draw the frame we read back.
+        // few frames to converge. Draw throwaway frames first so state settles, then draw the frame we read back.
         for (int32 w = 0; w < ViewportWarmupFrames; ++w)
         {
             VC->Invalidate();
@@ -622,24 +504,31 @@ void FImageCaptureService::CaptureRGBFromViewport(
         VC->Viewport->Draw();
 
         // The viewport render target is often a float / 10-bit format; ReadPixels lets the
-        // engine convert it to 8-bit sRGB FColor correctly (a raw GPU readback misinterprets
-        // a non-BGRA8 target → colour moire). Synchronous read, async save.
+        // engine convert it to 8-bit sRGB FColor correctly. Synchronous read, async save.
         TArray<FColor> Pixels;
         if (!VC->Viewport->ReadPixels(Pixels))
         {
             UE_LOG(LogImageCaptureService, Warning, TEXT("Viewport ReadPixels failed; RGB pose skipped"));
             continue;
         }
-        for (FColor& Px : Pixels) { Px.A = 255; }
 
         const FIntPoint Sz = VC->Viewport->GetSizeXY();
+        if (Sz.X <= 0 || Sz.Y <= 0 || Pixels.Num() != Sz.X * Sz.Y)
+        {
+            UE_LOG(LogImageCaptureService, Warning,
+                TEXT("Viewport ReadPixels size mismatch (%d pixels vs %dx%d); RGB pose skipped"),
+                Pixels.Num(), Sz.X, Sz.Y);
+            continue;
+        }
+        for (FColor& Px : Pixels) { Px.A = 255; }
+
         TSharedPtr<std::atomic<int32>> SaveCounter = SaveJobNum;
-        (*SaveCounter)++;
+        SaveCounter->fetch_add(1);
         Async(EAsyncExecution::ThreadPool,
-            [Pixels = MoveTemp(Pixels), Sz, Filename, SaveCounter]()
+            [Pixels = MoveTemp(Pixels), Sz, Filename, SaveCounter]() mutable
             {
-                FAsyncImageSaveTask(Pixels, Sz, Filename).DoWork();
-                (*SaveCounter)--;
+                FAsyncImageSaveTask(MoveTemp(Pixels), Sz, Filename).DoWork();
+                SaveCounter->fetch_sub(1);
             });
         bAnyCaptured = true;
     }
@@ -658,9 +547,6 @@ TArray<bool> FImageCaptureService::ComputeCompletedPoses(
         return Completed;
     }
 
-    // Build the expected (base, ext) list once: it is constant across poses (channels × cameras),
-    // differing only by the _Pose%03d suffix appended per pose below. Mirrors
-    // CaptureImageFromCurrentPose's checkbox-driven selection, gated the same way by bRgbOnly.
     TArray<TPair<FString, FString>> Expected;
     if (TSharedPtr<FVCCSimPanelSelection> SM = SelectionManager.Pin())
     {
@@ -689,7 +575,7 @@ TArray<bool> FImageCaptureService::ComputeCompletedPoses(
 
     if (Expected.Num() == 0)
     {
-        return Completed;   // nothing known to expect → treat all poses as not done (capture everything)
+        return Completed;
     }
 
     IFileManager& FM = IFileManager::Get();
@@ -699,7 +585,7 @@ TArray<bool> FImageCaptureService::ComputeCompletedPoses(
         for (const TPair<FString, FString>& E : Expected)
         {
             const FString Path = Dir / FString::Printf(TEXT("%s_Pose%03d.%s"), *E.Key, p, *E.Value);
-            if (FM.FileSize(*Path) <= 0)   // -1 missing, 0 empty (e.g. truncated at crash) → not done
+            if (FM.FileSize(*Path) <= 0)
             {
                 bAll = false;
                 break;

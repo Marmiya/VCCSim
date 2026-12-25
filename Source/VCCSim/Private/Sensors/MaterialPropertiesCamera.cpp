@@ -19,9 +19,18 @@ DEFINE_LOG_CATEGORY_STATIC(LogMaterialPropertiesCamera, Log, All);
 
 #include "Sensors/MaterialPropertiesCamera.h"
 #include "RenderingThread.h"
-#include "Async/AsyncWork.h"
-#include "Windows/WindowsHWrapper.h"
+#include "UObject/ConstructorHelpers.h"
 #include "RHI.h"
+
+UMaterialPropertiesCameraComponent::UMaterialPropertiesCameraComponent()
+{
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> DefaultMatPropsMat(
+        TEXT("/VCCSim/Materials/M_MatPropsCapture.M_MatPropsCapture"));
+    if (DefaultMatPropsMat.Succeeded())
+    {
+        MatPropsMaterial = DefaultMatPropsMat.Object;
+    }
+}
 
 void UMaterialPropertiesCameraComponent::Configure(const FSensorConfig& Config)
 {
@@ -47,13 +56,17 @@ void UMaterialPropertiesCameraComponent::SetCaptureComponent() const
     CaptureComponent->CaptureSource = SCS_FinalColorHDR;
     CaptureComponent->bAlwaysPersistRenderingState = true;
 
-    UMaterialInterface* MatPropsMaterial = LoadObject<UMaterialInterface>(
-        nullptr, TEXT("/VCCSim/Materials/M_MatPropsCapture"));
-    if (MatPropsMaterial)
+    UMaterialInterface* EffectiveMat = MatPropsMaterial;
+    if (!EffectiveMat)
+    {
+        EffectiveMat = LoadObject<UMaterialInterface>(
+            nullptr, TEXT("/VCCSim/Materials/M_MatPropsCapture"));
+    }
+    if (EffectiveMat)
     {
         CaptureComponent->PostProcessSettings.WeightedBlendables.Array.Empty();
         CaptureComponent->PostProcessSettings.WeightedBlendables.Array.Add(
-            FWeightedBlendable(1.0f, MatPropsMaterial));
+            FWeightedBlendable(1.0f, EffectiveMat));
     }
     else
     {
@@ -77,74 +90,68 @@ void UMaterialPropertiesCameraComponent::InitializeRenderTargets()
 {
     const FIntPoint RTSize = GetRenderTargetSize();
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
     RenderTarget->bForceLinearGamma = true;
     RenderTarget->SRGB = false;
     RenderTarget->RenderTargetFormat = RTF_RGBA16f;
     RenderTarget->bGPUSharedFlag = true;
     RenderTarget->bAutoGenerateMips = false;
-    RenderTarget->UpdateResource();
+    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
 }
 
 void UMaterialPropertiesCameraComponent::CaptureMaterialPropertiesScene()
 {
-    if (!CheckComponentAndRenderTarget())
+    RunOnGameThread(this, [](UMaterialPropertiesCameraComponent* Self)
     {
-        UE_LOG(LogMaterialPropertiesCamera, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
-
-    if (IsInGameThread())
-    {
-        CaptureComponent->CaptureSceneDeferred();
-    }
-    else
-    {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        if (!Self->CheckComponentAndRenderTarget())
         {
-            CaptureComponent->CaptureSceneDeferred();
-        });
-    }
-}
-
-void UMaterialPropertiesCameraComponent::ProcessMaterialPropertiesTexture(TFunction<void()> OnComplete)
-{
-    ProcessMaterialPropertiesTextureTemplate(std::move(OnComplete));
-}
-
-void UMaterialPropertiesCameraComponent::ProcessMaterialPropertiesTextureParam(
-    TFunction<void(const TArray<FFloat16Color>&)> OnComplete)
-{
-    ProcessMaterialPropertiesTextureTemplate(std::move(OnComplete));
+            UE_LOG(LogMaterialPropertiesCamera, Warning,
+                TEXT("Component or RenderTarget not valid! Try to initialize them."));
+            Self->InitializeRenderTargets();
+            Self->SetCaptureComponent();
+        }
+        if (Self->CaptureComponent)
+        {
+            Self->CaptureComponent->CaptureSceneDeferred();
+        }
+    });
 }
 
 void UMaterialPropertiesCameraComponent::AsyncGetMaterialPropertiesImageData(
     TFunction<void(const TArray<FFloat16Color>&)> Callback)
 {
-    AsyncTask(ENamedThreads::GameThread,
-        [this, Callback = MoveTemp(Callback)]() mutable
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<FFloat16Color>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](UMaterialPropertiesCameraComponent* Self)
         {
-            if (!CheckComponentAndRenderTarget())
+            if (!Self->CheckComponentAndRenderTarget())
             {
-                UE_LOG(LogMaterialPropertiesCamera, Warning, 
+                UE_LOG(LogMaterialPropertiesCamera, Warning,
                     TEXT("Component or RenderTarget not valid! Try to initialize them."));
-                InitializeRenderTargets();
-                SetCaptureComponent();
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
             }
 
-            CaptureComponent->CaptureScene();
+            if (!Self->CaptureComponent)
+            {
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
+                return;
+            }
 
-            const int32 W = Width;
-            const int32 H = Height;
-            const int32 SSAA = GetSSAAFactor();
-            EnqueueReadback(
-                [W, H, SSAA, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            const int32 SSAA = Self->GetSSAAFactor();
+            Self->EnqueueReadback(
+                [W, H, SSAA, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
                 {
                     TArray<FFloat16Color> Data;
                     UCameraBaseComponent::CopyOrDownsampleFloat16Linear(Mapped, RowPitchInPixels, W, H, SSAA, Data);
-                    Callback(Data);
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
                 });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
         });
 }

@@ -67,7 +67,7 @@ public:
 	bool bAcqReady = false;
 	
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VCCSim|Target")
-	AVCCSimPath* Path;
+	AVCCSimPath* Path = nullptr;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "VCCSim|Target")
 	bool bUsePath = false;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "VCCSim|Target")
@@ -86,7 +86,7 @@ protected:
 
 private:
 	UPROPERTY()
-	class USceneComponent* FlashRoot;
+	class USceneComponent* FlashRoot = nullptr;
 	UPROPERTY()
 	int32 CurrentIndex = 0;
 };

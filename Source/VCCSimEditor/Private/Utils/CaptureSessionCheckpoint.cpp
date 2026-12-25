@@ -16,6 +16,7 @@
 */
 
 #include "Utils/CaptureSessionCheckpoint.h"
+#include "Utils/VCCSimConfigManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
@@ -80,12 +81,15 @@ FCaptureSessionCheckpoint FCaptureSessionCheckpoint::Load(const FString& InCaptu
         Checkpoint.PathRotations.Reserve(Count);
         for (int32 i = 0; i + 5 < Path->Num(); i += 6)
         {
-            const double X  = (*Path)[i + 0]->AsNumber();
-            const double Y  = (*Path)[i + 1]->AsNumber();
-            const double Z  = (*Path)[i + 2]->AsNumber();
-            const double Pi = (*Path)[i + 3]->AsNumber();
-            const double Yw = (*Path)[i + 4]->AsNumber();
-            const double Rl = (*Path)[i + 5]->AsNumber();
+            double X = 0.0, Y = 0.0, Z = 0.0, Pi = 0.0, Yw = 0.0, Rl = 0.0;
+            const bool bOk =
+                (*Path)[i + 0].IsValid() && (*Path)[i + 0]->TryGetNumber(X) &&
+                (*Path)[i + 1].IsValid() && (*Path)[i + 1]->TryGetNumber(Y) &&
+                (*Path)[i + 2].IsValid() && (*Path)[i + 2]->TryGetNumber(Z) &&
+                (*Path)[i + 3].IsValid() && (*Path)[i + 3]->TryGetNumber(Pi) &&
+                (*Path)[i + 4].IsValid() && (*Path)[i + 4]->TryGetNumber(Yw) &&
+                (*Path)[i + 5].IsValid() && (*Path)[i + 5]->TryGetNumber(Rl);
+            if (!bOk) continue;
             Checkpoint.PathPositions.Add(FVector(X, Y, Z));
             Checkpoint.PathRotations.Add(FRotator(Pi, Yw, Rl));
         }
@@ -163,24 +167,7 @@ bool FCaptureSessionCheckpoint::Save() const
         WindowArray.Add(MakeShared<FJsonValueObject>(Obj));
     }
     Root->SetArrayField(TEXT("windows"), WindowArray);
-
-    FString JsonStr;
-    TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&JsonStr);
-    if (!FJsonSerializer::Serialize(Root, Writer))
-    {
-        return false;
-    }
-
-    const FString FinalPath = CapturesRoot / CheckpointFileName;
-    const FString TempPath = FinalPath + TEXT(".tmp");
-    IFileManager& FM = IFileManager::Get();
-    FM.MakeDirectory(*CapturesRoot, true);
-    if (!FFileHelper::SaveStringToFile(JsonStr, *TempPath))
-    {
-        return false;
-    }
-    FM.Delete(*FinalPath, false, true, true);
-    return FM.Move(*FinalPath, *TempPath, true);
+    return FVCCSimConfigManager::WriteJsonObjectAtomically(Root, CapturesRoot / CheckpointFileName);
 }
 
 bool FCaptureSessionCheckpoint::Exists(const FString& CapturesRoot)

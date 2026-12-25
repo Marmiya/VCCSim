@@ -18,6 +18,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Async.h"
 #include "Components/SceneComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Containers/Ticker.h"
@@ -78,6 +79,7 @@ struct VCCSIM_API FSensorDataPacket
 	ESensorType Type;
 	int32 SensorIndex;
 	AActor* OwnerActor;
+	FString OwnerActorName;
 	TSharedPtr<FSensorData> Data;
 	bool bValid;
 
@@ -193,12 +195,39 @@ public:
 	static void CopyOrDownsampleNormalFloat16(
 		const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, int32 SSAA, TArray<FFloat16Color>& OutData);
 
+	/** Copy a 1-spp R32F depth readback buffer row-by-row (respecting GPU row pitch). */
+	static void CopyFloat32(
+		const void* Mapped, int32 RowPitchInPixels, int32 OutW, int32 OutH, TArray<float>& OutData);
+
 protected:
 	bool CheckComponentAndRenderTarget() const;
 
+	/** Execute Work immediately when already on the GameThread, otherwise marshal safely via TWeakObjectPtr. */
+	template<typename TCamera, typename TWorkFn>
+	static void RunOnGameThread(
+		TCamera* Self,
+		TWorkFn&& Work,
+		TUniqueFunction<void()> OnExpired = nullptr)
+	{
+		if (IsInGameThread())
+		{
+			if (IsValid(Self)) Work(Self);
+			else if (OnExpired) OnExpired();
+			return;
+		}
+		TWeakObjectPtr<TCamera> WeakSelf(Self);
+		AsyncTask(ENamedThreads::GameThread,
+			[WeakSelf, Work = Forward<TWorkFn>(Work), OnExpired = MoveTemp(OnExpired)]() mutable
+			{
+				if (TCamera* Strong = WeakSelf.Get()) Work(Strong);
+				else if (OnExpired) OnExpired();
+			});
+	}
+
 	/** Enqueue a non-blocking GPU readback of RenderTarget. Once the GPU finishes the copy,
 	 *  a later PollReadbacks() locks the staging buffer and calls OnReady(MappedData,
-	 *  RowPitchInPixels) on the render thread. */
+	 *  RowPitchInPixels) on the render thread. On failure/teardown, OnReady(nullptr, 0) is
+	 *  guaranteed to be invoked so callers never deadlock waiting for completion. */
 	void EnqueueReadback(TUniqueFunction<void(const void* MappedData, int32 RowPitchInPixels)> OnReady);
 
 public:

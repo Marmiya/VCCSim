@@ -20,8 +20,6 @@
 #include "CoreMinimal.h"
 #include "Async/AsyncWork.h"
 
-struct FDCPoint;
-
 class VCCSIM_API FAsyncImageSaveTask : public FNonAbandonableTask
 {
 public:
@@ -29,6 +27,14 @@ public:
        const TArray<FColor>& InPixels,
        FIntPoint InSize, const FString& InFilePath)
        : Pixels(InPixels)
+       , Size(InSize)
+       , FilePath(InFilePath)
+    {}
+
+    FAsyncImageSaveTask(
+       TArray<FColor>&& InPixels,
+       FIntPoint InSize, const FString& InFilePath)
+       : Pixels(MoveTemp(InPixels))
        , Size(InSize)
        , FilePath(InFilePath)
     {}
@@ -59,6 +65,15 @@ public:
         , FilePath(InFilePath)
     {}
 
+    FAsyncDepthSaveTask(
+        TArray<float>&& InDepthPixels,
+        FIntPoint InSize,
+        const FString& InFilePath)
+        : DepthPixels(MoveTemp(InDepthPixels))
+        , Size(InSize)
+        , FilePath(InFilePath)
+    {}
+
     void DoWork();
 
     FORCEINLINE TStatId GetStatId() const
@@ -85,6 +100,15 @@ public:
         , FilePath(InFilePath)
     {}
 
+    FAsyncDepthEXRSaveTask(
+        TArray<float>&& InDepthMeters,
+        FIntPoint InSize,
+        const FString& InFilePath)
+        : DepthMeters(MoveTemp(InDepthMeters))
+        , Size(InSize)
+        , FilePath(InFilePath)
+    {}
+
     void DoWork();
 
     FORCEINLINE TStatId GetStatId() const
@@ -99,28 +123,6 @@ private:
     FString FilePath;
 };
 
-class FAsyncPLYSaveTask : public FNonAbandonableTask
-{
-public:
-    FAsyncPLYSaveTask(const TArray<FDCPoint>& InPointCloud, const FString& InFilePath)
-        : PointCloud(InPointCloud)
-        , FilePath(InFilePath)
-    {
-    }
-
-    void DoWork();
-    
-    FORCEINLINE TStatId GetStatId() const
-    {
-        RETURN_QUICK_DECLARE_CYCLE_STAT(FAsyncPLYSaveTask,
-            STATGROUP_ThreadPoolAsyncTasks);
-    }
-
-private:
-    TArray<FDCPoint> PointCloud;
-    FString FilePath;
-};
-
 class VCCSIM_API FAsyncEXRSaveTask : public FNonAbandonableTask
 {
 public:
@@ -129,6 +131,15 @@ public:
         FIntPoint InSize,
         const FString& InFilePath)
         : Pixels(InPixels)
+        , Size(InSize)
+        , FilePath(InFilePath)
+    {}
+
+    FAsyncEXRSaveTask(
+        TArray<FFloat16Color>&& InPixels,
+        FIntPoint InSize,
+        const FString& InFilePath)
+        : Pixels(MoveTemp(InPixels))
         , Size(InSize)
         , FilePath(InFilePath)
     {}
@@ -159,6 +170,15 @@ public:
         , FilePath(InFilePath)
     {}
 
+    FAsyncMatProps16SaveTask(
+        TArray<FFloat16Color>&& InPixels,
+        FIntPoint InSize,
+        const FString& InFilePath)
+        : Pixels(MoveTemp(InPixels))
+        , Size(InSize)
+        , FilePath(InFilePath)
+    {}
+
     void DoWork();
 
     FORCEINLINE TStatId GetStatId() const
@@ -169,60 +189,6 @@ public:
 
 private:
     TArray<FFloat16Color> Pixels;
-    FIntPoint Size;
-    FString FilePath;
-};
-
-class VCCSIM_API FAsyncDepthVisualSaveTask : public FNonAbandonableTask
-{
-public:
-    FAsyncDepthVisualSaveTask(
-        const TArray<float>& InDepthData,
-        FIntPoint InSize,
-        const FString& InFilePath)
-        : DepthData(InDepthData)
-        , Size(InSize)
-        , FilePath(InFilePath)
-    {}
-
-    void DoWork();
-
-    FORCEINLINE TStatId GetStatId() const
-    {
-        RETURN_QUICK_DECLARE_CYCLE_STAT(FAsyncDepthVisualSaveTask,
-           STATGROUP_ThreadPoolAsyncTasks);
-    }
-
-private:
-    void CalculateDynamicRange(float& OutMinRange, float& OutMaxRange) const;
-
-    TArray<float> DepthData;
-    FIntPoint Size;
-    FString FilePath;
-};
-
-class VCCSIM_API FAsyncNormalVisualSaveTask : public FNonAbandonableTask
-{
-public:
-    FAsyncNormalVisualSaveTask(
-        const TArray<FLinearColor>& InNormalPixels,
-        FIntPoint InSize,
-        const FString& InFilePath)
-        : NormalPixels(InNormalPixels)
-        , Size(InSize)
-        , FilePath(InFilePath)
-    {}
-
-    void DoWork();
-
-    FORCEINLINE TStatId GetStatId() const
-    {
-        RETURN_QUICK_DECLARE_CYCLE_STAT(FAsyncNormalVisualSaveTask,
-           STATGROUP_ThreadPoolAsyncTasks);
-    }
-
-private:
-    TArray<FLinearColor> NormalPixels;
     FIntPoint Size;
     FString FilePath;
 };

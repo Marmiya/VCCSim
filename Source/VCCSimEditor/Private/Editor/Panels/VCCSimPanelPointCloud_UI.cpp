@@ -38,7 +38,7 @@ TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudPanel()
                 SNew(SVerticalBox)
                 + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))
                 [
-                    SAssignNew(PointCloudStatusText, STextBlock)
+                    SNew(STextBlock)
                     .Font(FVCCSimUIHelpers::FontMono())
                     .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary())
                     .Text_Lambda([this]()
@@ -57,7 +57,7 @@ TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudPanel()
                     SNew(SHorizontalBox)
                     + SHorizontalBox::Slot().FillWidth(1.f)
                     [
-                        SAssignNew(PointCloudColorStatusText, STextBlock)
+                        SNew(STextBlock)
                         .Font(FVCCSimUIHelpers::FontMicroLabel())
                         .ColorAndOpacity_Lambda([this]()
                         {
@@ -73,7 +73,7 @@ TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudPanel()
                     ]
                     + SHorizontalBox::Slot().FillWidth(1.f)
                     [
-                        SAssignNew(PointCloudNormalStatusText, STextBlock)
+                        SNew(STextBlock)
                         .Font(FVCCSimUIHelpers::FontMicroLabel())
                         .ColorAndOpacity_Lambda([this]()
                         {
@@ -126,14 +126,13 @@ TSharedRef<SWidget> FVCCSimPanelPointCloud::CreatePointCloudButtons()
     return SNew(SHorizontalBox)
         + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 3.f, 0.f))
         [
-            FVCCSimUIHelpers::CreateDynamicButton(
-                []() { return FText::FromString(TEXT("Load PLY")); },
+            FVCCSimUIHelpers::CreateActionButton(
+                TEXT("Load PLY"),
                 FVCCSimUIHelpers::GetSecondaryButtonStyle(),
                 [this]() { return OnLoadPointCloudClicked(); },
                 nullptr,
                 TEXT("Load a .ply point cloud file"),
-                FMargin(6.f, 4.f),
-                &LoadPointCloudButton)
+                FMargin(6.f, 4.f))
         ]
         + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(1.5f, 0.f))
         [

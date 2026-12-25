@@ -22,6 +22,16 @@ DEFINE_LOG_CATEGORY_STATIC(LogSunPositionHelper, Log, All);
 
 bool FVCCSimSunPositionHelper::Calculate(const FSunParams& Params, float& OutElevation, float& OutAzimuth)
 {
+    if (!FDateTime::Validate(Params.Year, Params.Month, Params.Day, Params.Hour, Params.Minute, Params.Second, 0))
+    {
+        UE_LOG(LogSunPositionHelper, Warning,
+            TEXT("Invalid calendar date/time (%d-%02d-%02d %02d:%02d:%02d); clamping sun position to 0."),
+            Params.Year, Params.Month, Params.Day, Params.Hour, Params.Minute, Params.Second);
+        OutElevation = 0.0f;
+        OutAzimuth = 0.0f;
+        return false;
+    }
+
     FSunPositionData SunData;
     USunPositionFunctionLibrary::GetSunPosition(
         Params.Latitude,
@@ -37,8 +47,10 @@ bool FVCCSimSunPositionHelper::Calculate(const FSunParams& Params, float& OutEle
         SunData
     );
 
-    OutElevation = SunData.CorrectedElevation - 180.0f;
-    OutAzimuth   = SunData.Azimuth;
+    const float Elev = SunData.CorrectedElevation - 180.0f;
+    const float Azim = SunData.Azimuth;
+    OutElevation = FMath::IsFinite(Elev) ? Elev : 0.0f;
+    OutAzimuth   = FMath::IsFinite(Azim) ? Azim : 0.0f;
 
     UE_LOG(LogSunPositionHelper, Log,
         TEXT("Sun: Lat=%.2f Lon=%.2f %d-%02d-%02d %02d:%02d UTC%+.1f -> Elev=%.2f Az=%.2f"),

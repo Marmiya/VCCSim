@@ -16,7 +16,9 @@
 */
 
 #include "Core/VCCSim.h"
+#include "IImageWrapperModule.h"
 #include "Interfaces/IPluginManager.h"
+#include "Modules/ModuleManager.h"
 #include "Misc/Paths.h"
 #include "ShaderCore.h"
 
@@ -35,6 +37,9 @@ void FVCCSimModule::StartupModule()
 
     UE_LOG(LogVCCSim, Log,
     	TEXT("Registered shader directory mapping: /VCCSim -> %s"), *PluginShaderDir);
+
+    // Preload ImageWrapper on the GameThread so async ThreadPool save tasks can safely use GetModuleChecked.
+    FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
 }
 
 void FVCCSimModule::ShutdownModule()

@@ -19,8 +19,7 @@
 #include "Misc/ScopeExit.h"
 #include "Exporters/GLTFExporter.h"
 #include "Options/GLTFExportOptions.h"
-#include "UserData/GLTFMaterialUserData.h"
-#include "Modules/ModuleManager.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Components/DynamicMeshComponent.h"
 #include "UDynamicMesh.h"
 #include "DynamicMesh/DynamicMesh3.h"
@@ -31,6 +30,30 @@
 #include "Pawns/SimLookAtPath.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGTMaterialExporter, Log, All);
+
+namespace
+{
+    TArray<TSharedPtr<FJsonValue>> MakeVec3Json(const FVector& V)
+    {
+        return {
+            MakeShareable(new FJsonValueNumber(V.X)),
+            MakeShareable(new FJsonValueNumber(V.Y)),
+            MakeShareable(new FJsonValueNumber(V.Z))
+        };
+    }
+
+    FString SanitizeFolderName(const FString& RawLabel)
+    {
+        FString Clean = RawLabel;
+        static const TCHAR InvalidChars[] = { TEXT(':'), TEXT('/'), TEXT('\\'), TEXT('*'), TEXT('?'), TEXT('"'), TEXT('<'), TEXT('>'), TEXT('|') };
+        for (TCHAR C : InvalidChars)
+        {
+            Clean.ReplaceCharInline(C, TEXT('_'));
+        }
+        Clean.TrimStartAndEndInline();
+        return Clean.IsEmpty() ? TEXT("UnnamedActor") : Clean;
+    }
+}
 
 FGTMaterialExporter::FGTMaterialExporter() {}
 
@@ -120,13 +143,15 @@ bool FGTMaterialExporter::IsGlassMaterial(const UMaterialInterface* Mat)
 {
     if (!Mat) return false;
 
-    const FString Path = Mat->GetPathName().ToLower();
+    // Match material asset name rather than full package path so unrelated opaque assets
+    // stored under folders like /Game/Interior/... are not misclassified as glass.
+    const FString Name = Mat->GetName().ToLower();
     static const TCHAR* GlassTokens[] = {
         TEXT("window"), TEXT("glass"), TEXT("interior")
     };
     for (const TCHAR* Token : GlassTokens)
     {
-        if (Path.Contains(Token)) return true;
+        if (Name.Contains(Token)) return true;
     }
 
     if (Mat->GetBlendMode() == BLEND_Translucent) return true;
@@ -154,15 +179,6 @@ bool FGTMaterialExporter::WriteManifest(
         UE_LOG(LogGTMaterialExporter, Warning, TEXT("GT Manifest '%s': cannot read or parse mesh.gltf"), *Label);
         return false;
     }
-
-    auto MakeVec3Json = [](FVector V) -> TArray<TSharedPtr<FJsonValue>>
-    {
-        return {
-            MakeShareable(new FJsonValueNumber(V.X)),
-            MakeShareable(new FJsonValueNumber(V.Y)),
-            MakeShareable(new FJsonValueNumber(V.Z))
-        };
-    };
 
     TSharedPtr<FJsonObject> Root = MakeShareable(new FJsonObject);
     Root->SetStringField(TEXT("label"), Label);
@@ -194,6 +210,7 @@ bool FGTMaterialExporter::WriteManifest(
     }
 
     TArray<UMaterialInterface*> Materials;
+    TMap<FString, UMaterialInterface*> MaterialsByName;
     {
         TArray<UStaticMeshComponent*> MeshComps;
         Actor->GetComponents<UStaticMeshComponent>(MeshComps);
@@ -202,7 +219,12 @@ bool FGTMaterialExporter::WriteManifest(
             if (!MC || !MC->GetStaticMesh()) continue;
             for (int32 m = 0; m < MC->GetNumMaterials(); ++m)
             {
-                Materials.Add(MC->GetMaterial(m));
+                UMaterialInterface* Mat = MC->GetMaterial(m);
+                Materials.Add(Mat);
+                if (Mat)
+                {
+                    MaterialsByName.FindOrAdd(Mat->GetName(), Mat);
+                }
             }
         }
     }
@@ -216,13 +238,32 @@ bool FGTMaterialExporter::WriteManifest(
         TSharedPtr<FJsonObject> Slot = MakeShareable(new FJsonObject);
         Slot->SetNumberField(TEXT("slot"), PrimIdx);
 
-        FString MatName;
-        bool bIsGlass = false;
-        if (Materials.IsValidIndex(PrimIdx) && Materials[PrimIdx])
+        // Match glTF material name against UE materials first so multi-section meshes or
+        // omitted empty slots do not shift material_name / is_glass onto the wrong primitive.
+        UMaterialInterface* MatchedMat = nullptr;
+        FString GltfMatName;
+        if (GltfData.Materials.IsValidIndex(MatIdx))
         {
-            MatName = Materials[PrimIdx]->GetName();
-            bIsGlass = IsGlassMaterial(Materials[PrimIdx]);
+            GltfMatName = GltfData.Materials[MatIdx].Name;
+            if (!GltfMatName.IsEmpty())
+            {
+                if (UMaterialInterface** ByName = MaterialsByName.Find(GltfMatName))
+                {
+                    MatchedMat = *ByName;
+                }
+            }
         }
+        if (!MatchedMat && Materials.IsValidIndex(MatIdx))
+        {
+            MatchedMat = Materials[MatIdx];
+        }
+        if (!MatchedMat && Materials.IsValidIndex(PrimIdx))
+        {
+            MatchedMat = Materials[PrimIdx];
+        }
+
+        const FString MatName = MatchedMat ? MatchedMat->GetName() : GltfMatName;
+        const bool bIsGlass = MatchedMat ? IsGlassMaterial(MatchedMat) : false;
         Slot->SetStringField(TEXT("material_name"), MatName);
         Slot->SetBoolField(TEXT("is_glass"), bIsGlass);
 
@@ -250,9 +291,8 @@ bool FGTMaterialExporter::WriteManifest(
     return FFileHelper::SaveStringToFile(JsonStr, *(ActorDir / TEXT("manifest.json")));
 }
 
-void FGTMaterialExporter::RunExport(
+bool FGTMaterialExporter::RunExport(
     const TArray<FString>& ActorLabels,
-    const TArray<FGTFoliageExportEntry>& FoliageEntries,
     UWorld* World,
     const FString& BaseDir,
     const FString& SceneName,
@@ -264,7 +304,7 @@ void FGTMaterialExporter::RunExport(
     if (bExportInProgress)
     {
         OnComplete.ExecuteIfBound();
-        return;
+        return false;
     }
 
     bExportInProgress = true;
@@ -274,13 +314,14 @@ void FGTMaterialExporter::RunExport(
         OnComplete.ExecuteIfBound();
     });
 
-    ExportMaterials(ActorLabels, FoliageEntries, World, BaseDir, SceneName,
+    const bool bOk = ExportMaterials(ActorLabels, World, BaseDir, SceneName,
         TextureResolution, Signature, bBakeTextures, Wrapped);
+    bExportInProgress = false;
+    return bOk;
 }
 
-void FGTMaterialExporter::ExportMaterials(
+bool FGTMaterialExporter::ExportMaterials(
     const TArray<FString>& ActorLabels,
-    const TArray<FGTFoliageExportEntry>& FoliageEntries,
     UWorld* World,
     const FString& BaseDir,
     const FString& SceneName,
@@ -295,7 +336,7 @@ void FGTMaterialExporter::ExportMaterials(
         UE_LOG(LogGTMaterialExporter, Error, TEXT("%s"), *Msg);
         FVCCSimUIHelpers::ShowNotification(Msg, true);
         OnComplete.ExecuteIfBound();
-        return;
+        return false;
     }
 
     FPlatformFileManager::Get().GetPlatformFile().CreateDirectoryTree(*BaseDir);
@@ -306,7 +347,7 @@ void FGTMaterialExporter::ExportMaterials(
 
     TArray<AActor*> Actors;
     TArray<FString> Labels;
-    TArray<AActor*> TempFoliageActors;
+    TArray<AActor*> TempDynamicActors;
 
     for (const FString& Label : ActorLabels)
     {
@@ -316,15 +357,15 @@ void FGTMaterialExporter::ExportMaterials(
             UE_LOG(LogGTMaterialExporter, Warning, TEXT("GT Export: actor '%s' not found"), *Label);
             continue;
         }
-        if (HasExportableMeshMaterials(*Found))
+        const bool bHasStatic = HasExportableMeshMaterials(*Found);
+        if (bHasStatic)
         {
             Actors.Add(*Found);
             Labels.Add(Label);
-            continue;
         }
 
-        // DynamicMeshActor roofs: convert each dynamic mesh component to a transient static-mesh
-        // actor so it exports through the normal static-mesh path.
+        // Convert any dynamic mesh components (e.g. ADynamicMeshActor roofs) to transient
+        // static-mesh actors so they export cleanly even if the actor also owns static meshes.
         TArray<UDynamicMeshComponent*> DynComps;
         (*Found)->GetComponents<UDynamicMeshComponent>(DynComps);
         int32 Converted = 0;
@@ -346,66 +387,25 @@ void FGTMaterialExporter::ExportMaterials(
             Temp->SetActorEnableCollision(false);
             Temp->SetActorHiddenInGame(true);
 
-            const FString OutLabel = (DynComps.Num() > 1) ? FString::Printf(TEXT("%s_%d"), *Label, di) : Label;
+            const FString OutLabel = (bHasStatic || DynComps.Num() > 1)
+                ? FString::Printf(TEXT("%s_dyn%d"), *Label, di)
+                : Label;
             Temp->SetActorLabel(OutLabel);
             Actors.Add(Temp);
             Labels.Add(OutLabel);
-            TempFoliageActors.Add(Temp);
+            TempDynamicActors.Add(Temp);
             ++Converted;
         }
-        if (Converted == 0)
+        if (!bHasStatic && Converted == 0)
         {
             UE_LOG(LogGTMaterialExporter, Warning,
                 TEXT("GT Export: actor '%s' has no exportable static or dynamic mesh, skipped"), *Label);
         }
     }
 
-    for (const FGTFoliageExportEntry& Entry : FoliageEntries)
-    {
-        UStaticMesh* Mesh = Entry.Mesh.Get();
-        if (!Mesh)
-        {
-            UE_LOG(LogGTMaterialExporter, Warning, TEXT("GT Export: foliage '%s' mesh is null"), *Entry.Label);
-            continue;
-        }
-
-        FActorSpawnParameters SpawnParams;
-        SpawnParams.ObjectFlags |= RF_Transient;
-        SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-        AStaticMeshActor* TempActor = World->SpawnActor<AStaticMeshActor>(
-            AStaticMeshActor::StaticClass(),
-            Entry.WorldTransform,
-            SpawnParams);
-        if (!TempActor)
-        {
-            UE_LOG(LogGTMaterialExporter, Warning, TEXT("GT Export: failed to spawn temp actor for foliage '%s'"), *Entry.Label);
-            continue;
-        }
-
-        TempActor->SetMobility(EComponentMobility::Movable);
-        if (UStaticMeshComponent* MC = TempActor->GetStaticMeshComponent())
-        {
-            MC->SetStaticMesh(Mesh);
-        }
-        TempActor->SetActorEnableCollision(false);
-        TempActor->SetActorHiddenInGame(true);
-        TempActor->SetActorLabel(Entry.Label);
-
-        if (HasExportableMeshMaterials(TempActor))
-        {
-            Actors.Add(TempActor);
-            Labels.Add(Entry.Label);
-            TempFoliageActors.Add(TempActor);
-        }
-        else
-        {
-            World->DestroyActor(TempActor);
-        }
-    }
-
     ON_SCOPE_EXIT
     {
-        for (AActor* TempActor : TempFoliageActors)
+        for (AActor* TempActor : TempDynamicActors)
         {
             if (IsValid(TempActor))
             {
@@ -420,10 +420,11 @@ void FGTMaterialExporter::ExportMaterials(
         UE_LOG(LogGTMaterialExporter, Warning, TEXT("%s"), *Msg);
         FVCCSimUIHelpers::ShowNotification(Msg, true);
         OnComplete.ExecuteIfBound();
-        return;
+        return false;
     }
 
-    UGLTFExportOptions* Options = NewObject<UGLTFExportOptions>();
+    // Root Options with TStrongObjectPtr so GC triggered during long SlowTask export loops cannot collect it.
+    TStrongObjectPtr<UGLTFExportOptions> Options(NewObject<UGLTFExportOptions>());
     Options->ExportUniformScale = 0.01f;
     if (bBakeTextures)
     {
@@ -454,7 +455,7 @@ void FGTMaterialExporter::ExportMaterials(
         SceneTask.MakeDialog(false);
         SceneTask.EnterProgressFrame(1.0f);
 
-        const bool bSceneOk = UGLTFExporter::ExportToGLTF(World, GltfPath, Options, SelectedActors, Messages);
+        const bool bSceneOk = UGLTFExporter::ExportToGLTF(World, GltfPath, Options.Get(), SelectedActors, Messages);
 
         for (const FString& W : Messages.Warnings)
             UE_LOG(LogGTMaterialExporter, Warning, TEXT("GLTF scene: %s"), *W);
@@ -465,17 +466,8 @@ void FGTMaterialExporter::ExportMaterials(
         {
             UE_LOG(LogGTMaterialExporter, Error, TEXT("Textured scene export failed -> %s"), *GltfPath);
             OnComplete.ExecuteIfBound();
-            return;
+            return false;
         }
-
-        auto Vec3Json = [](const FVector& V) -> TArray<TSharedPtr<FJsonValue>>
-        {
-            return {
-                MakeShareable(new FJsonValueNumber(V.X)),
-                MakeShareable(new FJsonValueNumber(V.Y)),
-                MakeShareable(new FJsonValueNumber(V.Z))
-            };
-        };
 
         TSharedPtr<FJsonObject> SceneRoot = MakeShareable(new FJsonObject);
         SceneRoot->SetStringField(TEXT("scene_name"), SceneName);
@@ -494,11 +486,11 @@ void FGTMaterialExporter::ExportMaterials(
 
             TSharedPtr<FJsonObject> A = MakeShareable(new FJsonObject);
             A->SetStringField(TEXT("label"), Labels[i]);
-            A->SetArrayField(TEXT("location"), Vec3Json(Actor->GetActorLocation()));
-            A->SetArrayField(TEXT("rotation"), Vec3Json(FVector(Rot.Pitch, Rot.Yaw, Rot.Roll)));
-            A->SetArrayField(TEXT("scale"), Vec3Json(Actor->GetActorScale3D()));
-            A->SetArrayField(TEXT("aabb_min"), Vec3Json(Origin - Extent));
-            A->SetArrayField(TEXT("aabb_max"), Vec3Json(Origin + Extent));
+            A->SetArrayField(TEXT("location"), MakeVec3Json(Actor->GetActorLocation()));
+            A->SetArrayField(TEXT("rotation"), MakeVec3Json(FVector(Rot.Pitch, Rot.Yaw, Rot.Roll)));
+            A->SetArrayField(TEXT("scale"), MakeVec3Json(Actor->GetActorScale3D()));
+            A->SetArrayField(TEXT("aabb_min"), MakeVec3Json(Origin - Extent));
+            A->SetArrayField(TEXT("aabb_max"), MakeVec3Json(Origin + Extent));
             ActorsJson.Add(MakeShareable(new FJsonValueObject(A)));
         }
         SceneRoot->SetArrayField(TEXT("actors"), ActorsJson);
@@ -511,10 +503,12 @@ void FGTMaterialExporter::ExportMaterials(
         UE_LOG(LogGTMaterialExporter, Log, TEXT("Textured scene export done: %d actors -> %s"),
             Actors.Num(), *GltfPath);
         OnComplete.ExecuteIfBound();
-        return;
+        return true;
     }
 
     int32 SuccessCount = 0;
+    bool bCancelled = false;
+    TArray<FString> ExportedLabels;
     FScopedSlowTask SlowTask(Actors.Num(), FText::FromString(TEXT("Exporting GT materials...")));
     SlowTask.MakeDialog(true);
 
@@ -526,17 +520,19 @@ void FGTMaterialExporter::ExportMaterials(
         SlowTask.EnterProgressFrame(1.0f, FText::FromString(FString::Printf(TEXT("Exporting: %s (%d/%d)"), *Label, i + 1, Actors.Num())));
         if (SlowTask.ShouldCancel())
         {
+            bCancelled = true;
             UE_LOG(LogGTMaterialExporter, Warning, TEXT("GT Export cancelled by user after %d/%d actors"), i, Actors.Num());
             break;
         }
 
-        const FString ActorDir = BaseDir / Label;
+        const FString FolderName = SanitizeFolderName(Label);
+        const FString ActorDir = BaseDir / FolderName;
         IFileManager::Get().MakeDirectory(*ActorDir, true);
         const FString GltfPath = ActorDir / TEXT("mesh.gltf");
 
         TSet<AActor*> SelectedActors = { Actor };
         FGLTFExportMessages Messages;
-        const bool bExportOk = UGLTFExporter::ExportToGLTF(World, GltfPath, Options, SelectedActors, Messages);
+        const bool bExportOk = UGLTFExporter::ExportToGLTF(World, GltfPath, Options.Get(), SelectedActors, Messages);
 
         for (const FString& W : Messages.Warnings)
             UE_LOG(LogGTMaterialExporter, Warning, TEXT("GLTF '%s': %s"), *Label, *W);
@@ -557,19 +553,23 @@ void FGTMaterialExporter::ExportMaterials(
         else
         {
             ++SuccessCount;
+            ExportedLabels.Add(FolderName);
         }
     }
 
+    const int32 Total = Actors.Num();
+    const bool bAllSucceeded = !bCancelled && (SuccessCount == Total) && (SuccessCount > 0);
+    if (bAllSucceeded)
     {
         TSharedPtr<FJsonObject> SceneRoot = MakeShareable(new FJsonObject);
         SceneRoot->SetStringField(TEXT("scene_name"), SceneName);
         SceneRoot->SetStringField(TEXT("exported_at"), FDateTime::Now().ToString());
         SceneRoot->SetStringField(TEXT("signature"), Signature);
         TArray<TSharedPtr<FJsonValue>> ActorsJson;
-        for (int32 i = 0; i < Actors.Num(); ++i)
+        for (const FString& ExportedLabel : ExportedLabels)
         {
             TSharedPtr<FJsonObject> A = MakeShareable(new FJsonObject);
-            A->SetStringField(TEXT("label"), Labels[i]);
+            A->SetStringField(TEXT("label"), ExportedLabel);
             ActorsJson.Add(MakeShareable(new FJsonValueObject(A)));
         }
         SceneRoot->SetArrayField(TEXT("actors"), ActorsJson);
@@ -579,13 +579,14 @@ void FGTMaterialExporter::ExportMaterials(
         FFileHelper::SaveStringToFile(SceneJson, *(BaseDir / TEXT("manifest.json")));
     }
 
-    const int32 Total = Actors.Num();
-    const FString Msg = (SuccessCount == Total)
+    const FString Msg = bAllSucceeded
         ? FString::Printf(TEXT("GT export done: %d/%d actors -> %s"), SuccessCount, Total, *BaseDir)
-        : FString::Printf(TEXT("GT export completed with errors: %d/%d succeeded -> %s"), SuccessCount, Total, *BaseDir);
+        : FString::Printf(TEXT("GT export %s: %d/%d succeeded -> %s"),
+            bCancelled ? TEXT("cancelled") : TEXT("completed with errors"), SuccessCount, Total, *BaseDir);
     UE_LOG(LogGTMaterialExporter, Log, TEXT("%s"), *Msg);
-    FVCCSimUIHelpers::ShowNotification(Msg, SuccessCount < Total);
+    FVCCSimUIHelpers::ShowNotification(Msg, !bAllSucceeded);
     OnComplete.ExecuteIfBound();
+    return bAllSucceeded;
 }
 
 FString FGTMaterialExporter::ComputeSignature(
@@ -630,10 +631,27 @@ FString FGTMaterialExporter::ComputeSignature(
             if (!MC) continue;
             UStaticMesh* SM = MC->GetStaticMesh();
             Canon += TEXT("|m=") + (SM ? SM->GetPathName() : FString(TEXT("none")));
+            if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(MC))
+            {
+                Canon += FString::Printf(TEXT("|inst=%d"), ISM->GetInstanceCount());
+            }
             for (int32 m = 0; m < MC->GetNumMaterials(); ++m)
             {
                 UMaterialInterface* Mat = MC->GetMaterial(m);
                 Canon += TEXT("|mat=") + (Mat ? Mat->GetPathName() : FString(TEXT("none")));
+            }
+        }
+        TArray<UDynamicMeshComponent*> DynComps;
+        Actor->GetComponents<UDynamicMeshComponent>(DynComps);
+        for (UDynamicMeshComponent* DMC : DynComps)
+        {
+            if (!DMC) continue;
+            UDynamicMesh* Dyn = DMC->GetDynamicMesh();
+            Canon += FString::Printf(TEXT("|dyn=%d"), Dyn ? Dyn->GetTriangleCount() : 0);
+            for (int32 m = 0; m < DMC->GetNumMaterials(); ++m)
+            {
+                UMaterialInterface* Mat = DMC->GetMaterial(m);
+                Canon += TEXT("|dmat=") + (Mat ? Mat->GetPathName() : FString(TEXT("none")));
             }
         }
     }

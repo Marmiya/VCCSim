@@ -1,4 +1,5 @@
 #include "Simulation/SafeZoneAnalyzer.h"
+#include "SceneAnalysisMeshUtils.h"
 #include "ProceduralMeshComponent.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSafeZoneAnalyzer, Log, All);
@@ -140,104 +141,9 @@ void USafeZoneAnalyzer::CreateSafeZoneMesh()
     for (int32 BoxIndex = 0; BoxIndex < MeshSafeZones.Num(); BoxIndex++)
     {
         const FBox& SafeZoneBox = MeshSafeZones[BoxIndex];
-        
-        // Get the box dimensions
-        FVector BoxMin = SafeZoneBox.Min;
-        FVector BoxMax = SafeZoneBox.Max;
-        
-        // Base vertex index for this box
-        int32 BaseVertexIndex = Vertices.Num();
-        
-        // Define the 8 corners of the box
-        Vertices.Add(FVector(BoxMin.X, BoxMin.Y, BoxMin.Z)); // 0: bottom left back
-        Vertices.Add(FVector(BoxMax.X, BoxMin.Y, BoxMin.Z)); // 1: bottom right back
-        Vertices.Add(FVector(BoxMax.X, BoxMax.Y, BoxMin.Z)); // 2: bottom right front
-        Vertices.Add(FVector(BoxMin.X, BoxMax.Y, BoxMin.Z)); // 3: bottom left front
-        Vertices.Add(FVector(BoxMin.X, BoxMin.Y, BoxMax.Z)); // 4: top left back
-        Vertices.Add(FVector(BoxMax.X, BoxMin.Y, BoxMax.Z)); // 5: top right back
-        Vertices.Add(FVector(BoxMax.X, BoxMax.Y, BoxMax.Z)); // 6: top right front
-        Vertices.Add(FVector(BoxMin.X, BoxMax.Y, BoxMax.Z)); // 7: top left front
-        
-        // Add colors for all 8 vertices
-        for (int32 i = 0; i < 8; ++i)
-        {
-            VertexColors.Add(BoxColor);
-        }
-        
-        // Add texture coordinates
-        UV0.Add(FVector2D(0, 0)); // 0
-        UV0.Add(FVector2D(1, 0)); // 1
-        UV0.Add(FVector2D(1, 1)); // 2
-        UV0.Add(FVector2D(0, 1)); // 3
-        UV0.Add(FVector2D(0, 0)); // 4
-        UV0.Add(FVector2D(1, 0)); // 5
-        UV0.Add(FVector2D(1, 1)); // 6
-        UV0.Add(FVector2D(0, 1)); // 7
-        
-        // Add normals
-        Normals.Add(FVector(0, 0, -1)); // Bottom face
-        Normals.Add(FVector(0, 0, -1));
-        Normals.Add(FVector(0, 0, -1));
-        Normals.Add(FVector(0, 0, -1));
-        Normals.Add(FVector(0, 0, 1));  // Top face
-        Normals.Add(FVector(0, 0, 1));
-        Normals.Add(FVector(0, 0, 1));
-        Normals.Add(FVector(0, 0, 1));
-        
-        // Add tangents
-        for (int32 i = 0; i < 8; ++i)
-        {
-            Tangents.Add(FProcMeshTangent(1, 0, 0));
-        }
-        
-        // Add triangles for each face (12 triangles total)
-        // Bottom face (0,1,2,3)
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 1);
-        Triangles.Add(BaseVertexIndex + 2);
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 2);
-        Triangles.Add(BaseVertexIndex + 3);
-        
-        // Top face (4,5,6,7)
-        Triangles.Add(BaseVertexIndex + 4);
-        Triangles.Add(BaseVertexIndex + 6);
-        Triangles.Add(BaseVertexIndex + 5);
-        Triangles.Add(BaseVertexIndex + 4);
-        Triangles.Add(BaseVertexIndex + 7);
-        Triangles.Add(BaseVertexIndex + 6);
-        
-        // Front face (3,2,6,7)
-        Triangles.Add(BaseVertexIndex + 3);
-        Triangles.Add(BaseVertexIndex + 2);
-        Triangles.Add(BaseVertexIndex + 6);
-        Triangles.Add(BaseVertexIndex + 3);
-        Triangles.Add(BaseVertexIndex + 6);
-        Triangles.Add(BaseVertexIndex + 7);
-        
-        // Back face (0,1,5,4)
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 5);
-        Triangles.Add(BaseVertexIndex + 1);
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 4);
-        Triangles.Add(BaseVertexIndex + 5);
-        
-        // Left face (0,3,7,4)
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 3);
-        Triangles.Add(BaseVertexIndex + 7);
-        Triangles.Add(BaseVertexIndex + 0);
-        Triangles.Add(BaseVertexIndex + 7);
-        Triangles.Add(BaseVertexIndex + 4);
-        
-        // Right face (1,2,6,5)
-        Triangles.Add(BaseVertexIndex + 1);
-        Triangles.Add(BaseVertexIndex + 6);
-        Triangles.Add(BaseVertexIndex + 2);
-        Triangles.Add(BaseVertexIndex + 1);
-        Triangles.Add(BaseVertexIndex + 5);
-        Triangles.Add(BaseVertexIndex + 6);
+        VCCSimSceneAnalysis::AppendBoxMesh(
+            SafeZoneBox.Min, SafeZoneBox.Max, BoxColor, /*bCornerNormals=*/false,
+            Vertices, Triangles, Normals, UV0, VertexColors, Tangents);
     }
     
     // Create the mesh section

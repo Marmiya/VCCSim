@@ -42,6 +42,7 @@ public:
 
 private:
     EActiveTimerReturnType AutoSavePanelState(double InCurrentTime, float InDeltaTime);
+    void OnMapOpened(const FString& Filename, bool bAsTemplate);
 
     void LoadLogoImages();
     void CreateMainLayout();
@@ -62,6 +63,7 @@ private:
     TSharedPtr<FVCCSimPanelPathImageCapture> PathImageCaptureManager;
     TSharedPtr<FVCCSimPanelSceneAnalysis> SceneAnalysisManager;
 
+    FDelegateHandle MapOpenedHandle;
     int32 ActiveTabIndex = 0;
 };
 

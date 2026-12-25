@@ -384,6 +384,11 @@ void APreciseDrone::FollowThePathAndSteer()
     
     // Calculate desired speeds based on curvature of path ahead
     float SplineLength = Path->Spline->GetSplineLength();
+    if (SplineLength <= KINDA_SMALL_NUMBER)
+    {
+        bUsePath = false;
+        return;
+    }
     float LookAheadDistance = FMath::Clamp(CurrentHorizontalSpeed * 0.3f, 50.0f, 150.0f);
     float NextDistance = FMath::Min(CourseDistance + LookAheadDistance, SplineLength);
     
@@ -441,9 +446,9 @@ void APreciseDrone::FollowThePathAndSteer()
     CourseDistance += DistanceToAdvance;
     
     // Ensure we stay within spline bounds (for looping)
-    while (CourseDistance >= SplineLength)
+    if (CourseDistance >= SplineLength)
     {
-        CourseDistance -= SplineLength;
+        CourseDistance = FMath::Fmod(CourseDistance, SplineLength);
     }
     
     // Get exact position and rotation from the spline

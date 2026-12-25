@@ -16,6 +16,8 @@
 */
 
 #include "Editor/Panels/VCCSimPanelSelection.h"
+#include "Pawns/FlashPawn.h"
+#include "Pawns/SimLookAtPath.h"
 #include "Utils/VCCSimUIHelpers.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
@@ -138,10 +140,19 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreatePawnSelectPanel()
         .Padding(FMargin(0.f, 0.f, 6.f, 0.f))
         [
             FVCCSimUIHelpers::CreateWell(
-                SAssignNew(SelectedFlashPawnText, STextBlock)
-                .Text(FText::FromString(TEXT("None selected")))
+                SNew(STextBlock)
+                .Text_Lambda([this]()
+                {
+                    AFlashPawn* Pawn = SelectedFlashPawn.Get();
+                    return FText::FromString(Pawn ? Pawn->GetActorLabel() : TEXT("None selected"));
+                })
                 .Font(FVCCSimUIHelpers::FontMono())
-                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary()),
+                .ColorAndOpacity_Lambda([this]()
+                {
+                    return FSlateColor(SelectedFlashPawn.IsValid()
+                        ? FVCCSimUIHelpers::ColorTextPrimary()
+                        : FVCCSimUIHelpers::ColorTextMuted());
+                }),
                 FMargin(7.f, 5.f))
         ]
         + SHorizontalBox::Slot()
@@ -527,20 +538,40 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreateTargetActorListPanel()
             + SWrapBox::Slot()
             [
                 FVCCSimUIHelpers::CreateDynamicButton(
-                    [this]() { return FText::FromString(HiddenUnmatchedActors.Num() > 0 ? TEXT("Show Unmatched") : TEXT("Hide Unmatched")); },
+                    [this]()
+                    {
+                        const bool bAnyHidden = HiddenUnmatchedActors.ContainsByPredicate(
+                            [](const TWeakObjectPtr<AActor>& WA) { return WA.IsValid(); });
+                        return FText::FromString(bAnyHidden ? TEXT("Show Unmatched") : TEXT("Hide Unmatched"));
+                    },
                     FVCCSimUIHelpers::GetSecondaryButtonStyle(),
                     [this]() { return OnHideUnmatchedActorsClicked(); },
-                    [this]() { return TargetActorItems.Num() > 0 || HiddenUnmatchedActors.Num() > 0; },
+                    [this]()
+                    {
+                        const bool bAnyHidden = HiddenUnmatchedActors.ContainsByPredicate(
+                            [](const TWeakObjectPtr<AActor>& WA) { return WA.IsValid(); });
+                        return TargetActorItems.Num() > 0 || bAnyHidden;
+                    },
                     TEXT("Temporarily hide green (unmatched non-ground) actors to inspect detected buildings"),
                     FMargin(8.f, 4.f))
             ]
             + SWrapBox::Slot()
             [
                 FVCCSimUIHelpers::CreateDynamicButton(
-                    [this]() { return FText::FromString(HiddenGroundActors.Num() > 0 ? TEXT("Show Ground") : TEXT("Hide Ground")); },
+                    [this]()
+                    {
+                        const bool bAnyHidden = HiddenGroundActors.ContainsByPredicate(
+                            [](const TWeakObjectPtr<AActor>& WA) { return WA.IsValid(); });
+                        return FText::FromString(bAnyHidden ? TEXT("Show Ground") : TEXT("Hide Ground"));
+                    },
                     FVCCSimUIHelpers::GetSecondaryButtonStyle(),
                     [this]() { return OnHideGroundActorsClicked(); },
-                    [this]() { return TargetActorItems.Num() > 0 || HiddenGroundActors.Num() > 0; },
+                    [this]()
+                    {
+                        const bool bAnyHidden = HiddenGroundActors.ContainsByPredicate(
+                            [](const TWeakObjectPtr<AActor>& WA) { return WA.IsValid(); });
+                        return TargetActorItems.Num() > 0 || bAnyHidden;
+                    },
                     TEXT("Temporarily hide ground-classified actors to verify building clustering"),
                     FMargin(8.f, 4.f))
             ]
@@ -833,10 +864,19 @@ TSharedRef<SWidget> FVCCSimPanelSelection::CreateLookAtSelectPanel()
         .Padding(FMargin(0.f, 0.f, 6.f, 0.f))
         [
             FVCCSimUIHelpers::CreateWell(
-                SAssignNew(SelectedLookAtText, STextBlock)
-                .Text(FText::FromString(TEXT("None selected")))
+                SNew(STextBlock)
+                .Text_Lambda([this]()
+                {
+                    AVCCSimLookAtPath* LookAt = SelectedLookAtPath.Get();
+                    return FText::FromString(LookAt ? LookAt->GetActorLabel() : TEXT("None selected"));
+                })
                 .Font(FVCCSimUIHelpers::FontMono())
-                .ColorAndOpacity(FVCCSimUIHelpers::ColorTextPrimary()),
+                .ColorAndOpacity_Lambda([this]()
+                {
+                    return FSlateColor(SelectedLookAtPath.IsValid()
+                        ? FVCCSimUIHelpers::ColorTextPrimary()
+                        : FVCCSimUIHelpers::ColorTextMuted());
+                }),
                 FMargin(7.f, 5.f))
         ]
         + SHorizontalBox::Slot()

@@ -31,7 +31,14 @@ DEFINE_LOG_CATEGORY_STATIC(LogPathImageCapture, Log, All);
 #include "Pawns/FlashPawn.h"
 #include "Pawns/SimLookAtPath.h"
 #include "Sensors/RGBCamera.h"
+#include "Sensors/RGBLinearCamera.h"
 #include "Sensors/DepthCamera.h"
+#include "Sensors/SegmentationCamera.h"
+#include "Sensors/NormalCamera.h"
+#include "Sensors/BaseColorCamera.h"
+#include "Sensors/BaseColorLinearCamera.h"
+#include "Sensors/MaterialPropertiesCamera.h"
+#include "Sensors/ShadingCamera.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/DirectionalLight.h"
 #include "Components/DirectionalLightComponent.h"
@@ -39,6 +46,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogPathImageCapture, Log, All);
 #include "Components/SkyLightComponent.h"
 #include "Engine/ExponentialHeightFog.h"
 #include "Components/ExponentialHeightFogComponent.h"
+#include "Engine/PostProcessVolume.h"
 #include "Styling/AppStyle.h"
 #include "Styling/CoreStyle.h"
 #include "Utils/TrajectoryViewer.h"
@@ -58,6 +66,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogPathImageCapture, Log, All);
 
 static bool EnsureGameView()
 {
+    if (!GEditor) return false;
     for (FLevelEditorViewportClient* Client : GEditor->GetLevelViewportClients())
     {
         if (Client && Client->IsPerspective())
@@ -75,7 +84,7 @@ static bool EnsureGameView()
 
 static void RestoreGameView(bool bWasChangedByUs)
 {
-    if (!bWasChangedByUs) return;
+    if (!bWasChangedByUs || !GEditor) return;
     for (FLevelEditorViewportClient* Client : GEditor->GetLevelViewportClients())
     {
         if (Client && Client->IsPerspective())
@@ -97,13 +106,7 @@ namespace
 {
     bool WriteJsonObjectToFile(const TSharedRef<FJsonObject>& Obj, const FString& FilePath)
     {
-        FString OutString;
-        TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutString);
-        if (!FJsonSerializer::Serialize(Obj, Writer))
-        {
-            return false;
-        }
-        return FFileHelper::SaveStringToFile(OutString, *FilePath);
+        return FVCCSimConfigManager::WriteJsonObjectAtomically(Obj, FilePath);
     }
 
     void WriteIntrinsicsJsonFromFlashPawn(AFlashPawn* Pawn, const FString& OutDir)
@@ -144,6 +147,11 @@ namespace
         Root->SetNumberField(TEXT("cy"),     Cy);
         Root->SetNumberField(TEXT("fov_h_deg"), FOV);
 
+        if (UShadingCameraComponent* ShadingCam = Pawn->FindComponentByClass<UShadingCameraComponent>())
+        {
+            Root->SetNumberField(TEXT("shading_diffuse_scale"), ShadingCam->DiffuseScale);
+        }
+
         if (Cameras.Num() > 1)
         {
             TArray<TSharedPtr<FJsonValue>> ExtraCams;
@@ -173,30 +181,14 @@ namespace
             FxFy, Cx, Cy, Width, Height, FOV);
     }
 
-    void WriteLightingJsonFromWorld(UWorld* World, const FString& OutDir)
+    void WriteLightingJsonFromWorld(UWorld* World, AFlashPawn* Pawn, const FString& OutDir)
     {
         if (!World)
         {
             return;
         }
 
-        ADirectionalLight* Best = nullptr;
-        float BestIntensity = -1.0f;
-        for (TActorIterator<ADirectionalLight> It(World); It; ++It)
-        {
-            ADirectionalLight* Light = *It;
-            if (!Light) continue;
-            UDirectionalLightComponent* Comp = Cast<UDirectionalLightComponent>(
-                Light->GetLightComponent());
-            if (!Comp || !Comp->bAffectsWorld) continue;
-            const float Intensity = Comp->Intensity;
-            if (Intensity > BestIntensity)
-            {
-                Best = Light;
-                BestIntensity = Intensity;
-            }
-        }
-
+        ADirectionalLight* Best = FLightingManager::FindPrimarySunLight(World);
         if (!Best)
         {
             UE_LOG(LogPathImageCapture, Warning,
@@ -249,14 +241,63 @@ namespace
             Root->SetNumberField(TEXT("sun_angular_diameter_deg"), Comp->LightSourceAngle);
         }
 
-        Root->SetStringField(TEXT("exposure_mode"), TEXT("manual"));
-        Root->SetNumberField(TEXT("exposure_value"), 1.0);
+        FString ExposureMode = TEXT("manual");
+        double ExposureBias = 0.0;
+        bool bFoundExposureVolume = false;
+        float BestPPPriority = -FLT_MAX;
+        for (TActorIterator<APostProcessVolume> It(World); It; ++It)
+        {
+            APostProcessVolume* PPV = *It;
+            if (!PPV || !PPV->bEnabled || !PPV->bUnbound) continue;
+            if (PPV->Priority >= BestPPPriority)
+            {
+                const FPostProcessSettings& S = PPV->Settings;
+                if (S.bOverride_AutoExposureMethod || S.bOverride_AutoExposureBias)
+                {
+                    BestPPPriority = PPV->Priority;
+                    bFoundExposureVolume = true;
+                    if (S.bOverride_AutoExposureMethod)
+                    {
+                        switch (S.AutoExposureMethod)
+                        {
+                        case AEM_Histogram: ExposureMode = TEXT("histogram"); break;
+                        case AEM_Basic:     ExposureMode = TEXT("basic"); break;
+                        case AEM_Manual:    ExposureMode = TEXT("manual"); break;
+                        default:            ExposureMode = TEXT("auto"); break;
+                        }
+                    }
+                    if (S.bOverride_AutoExposureBias)
+                    {
+                        ExposureBias = S.AutoExposureBias;
+                    }
+                }
+            }
+        }
+
+        Root->SetStringField(TEXT("exposure_mode"), ExposureMode);
+        Root->SetNumberField(TEXT("exposure_value"), bFoundExposureVolume ? ExposureBias : 1.0);
+        Root->SetNumberField(TEXT("exposure_bias_ev"), ExposureBias);
         Root->SetStringField(TEXT("tone_curve"), TEXT("disabled"));
+
+        if (Pawn)
+        {
+            if (UShadingCameraComponent* ShadingCam = Pawn->FindComponentByClass<UShadingCameraComponent>())
+            {
+                Root->SetNumberField(TEXT("shading_diffuse_scale"), ShadingCam->DiffuseScale);
+            }
+        }
 
         ASkyLight* SkyLight = nullptr;
         for (TActorIterator<ASkyLight> It(World); It; ++It)
         {
-            if (*It) { SkyLight = *It; break; }
+            ASkyLight* Candidate = *It;
+            if (!Candidate || Candidate->IsHiddenEd()) continue;
+            USkyLightComponent* SkyComp = Candidate->GetLightComponent();
+            if (SkyComp && SkyComp->bAffectsWorld && SkyComp->IsVisible())
+            {
+                SkyLight = Candidate;
+                break;
+            }
         }
         if (SkyLight)
         {
@@ -273,7 +314,14 @@ namespace
         AExponentialHeightFog* Fog = nullptr;
         for (TActorIterator<AExponentialHeightFog> It(World); It; ++It)
         {
-            if (*It) { Fog = *It; break; }
+            AExponentialHeightFog* Candidate = *It;
+            if (!Candidate || Candidate->IsHiddenEd()) continue;
+            UExponentialHeightFogComponent* FC = Candidate->GetComponent();
+            if (FC && FC->IsVisible())
+            {
+                Fog = Candidate;
+                break;
+            }
         }
         UExponentialHeightFogComponent* FogComp = Fog ? Fog->GetComponent() : nullptr;
         if (FogComp && FogComp->FogDensity > 0.0f)
@@ -305,21 +353,49 @@ namespace
     }
 }
 
+static FTransform GetPrimaryCameraRelativeToPawn(AFlashPawn* Pawn)
+{
+    if (!Pawn) return FTransform::Identity;
+    UCameraBaseComponent* Cam = Pawn->FindComponentByClass<URGBCameraComponent>();
+    if (!Cam)
+    {
+        Cam = Pawn->FindComponentByClass<UCameraBaseComponent>();
+    }
+    if (!Cam) return FTransform::Identity;
+    return Cam->GetComponentTransform().GetRelativeTransform(Pawn->GetActorTransform());
+}
+
 static void ApplyCameraLocalTransform(
     AFlashPawn* Pawn,
     TArray<FVector>& Positions,
     TArray<FRotator>& Rotations)
 {
-    TArray<URGBCameraComponent*> Cameras;
-    Pawn->GetComponents<URGBCameraComponent>(Cameras);
-    if (Cameras.Num() == 0) return;
-    const FVector LocalPos = Cameras[0]->GetRelativeLocation();
-    const FQuat   LocalRot = Cameras[0]->GetRelativeRotation().Quaternion();
-    for (int32 i = 0; i < Positions.Num(); ++i)
+    const FTransform Rel = GetPrimaryCameraRelativeToPawn(Pawn);
+    const FVector LocalPos = Rel.GetLocation();
+    const FQuat   LocalRot = Rel.GetRotation();
+    const int32 N = FMath::Min(Positions.Num(), Rotations.Num());
+    for (int32 i = 0; i < N; ++i)
     {
         const FQuat ActorRot = Rotations[i].Quaternion();
         Positions[i] = Positions[i] + ActorRot.RotateVector(LocalPos);
         Rotations[i] = (ActorRot * LocalRot).Rotator();
+    }
+}
+
+static void InvertCameraLocalTransform(
+    AFlashPawn* Pawn,
+    TArray<FVector>& Positions,
+    TArray<FRotator>& Rotations)
+{
+    const FTransform Rel = GetPrimaryCameraRelativeToPawn(Pawn);
+    const FVector LocalPos = Rel.GetLocation();
+    const FQuat   InvLocalRot = Rel.GetRotation().Inverse();
+    const int32 N = FMath::Min(Positions.Num(), Rotations.Num());
+    for (int32 i = 0; i < N; ++i)
+    {
+        const FQuat ActorRot = Rotations[i].Quaternion() * InvLocalRot;
+        Positions[i] = Positions[i] - ActorRot.RotateVector(LocalPos);
+        Rotations[i] = ActorRot.Rotator();
     }
 }
 
@@ -330,39 +406,10 @@ static void ApplyCameraLocalTransform(
 FVCCSimPanelPathImageCapture::FVCCSimPanelPathImageCapture()
 {
     PathGenerator = MakeShared<FPathGenerator>();
-    // ImageCaptureService is initialized in SetSelectionManager, as it depends on it.
-
-    OrbitMarginValue      = OrbitMargin;
-    OrbitStartHeightValue = OrbitStartHeight;
-    OrbitCameraHFOVValue  = OrbitCameraHFOV;
-    OrbitHOverlapValue    = OrbitHOverlap;
-    OrbitVOverlapValue    = OrbitVOverlap;
-    OrbitSurveyOverlapValue = OrbitSurveyOverlap;
-    OrbitNadirAltValue    = OrbitNadirAlt;
-    OrbitNadirTiltValue   = OrbitNadirTiltAngle;
-    OrbitObliqueRingsValue = OrbitObliqueRings;
-    OrbitSurveyBufferMValue = OrbitSurveyBuffer / 100.f;
-    CaptureTickIntervalValue = CaptureTickInterval;
-    PoseWarmupFramesValue = PoseWarmupFrames;
 
     SurveyScopeOptions.Add(MakeShared<FString>(TEXT("All Targets")));
     SurveyScopeOptions.Add(MakeShared<FString>(TEXT("Skip Ground")));
     SurveyScopeOptions.Add(MakeShared<FString>(TEXT("Buildings Only")));
-
-    for (int32 i = 0; i < NumLightingConditions; ++i)
-    {
-        LightingElevationValue[i] = LightingElevation[i];
-        LightingAzimuthValue[i]   = LightingAzimuth[i];
-    }
-    SunCalcLatValue      = SunCalcLatitude;
-    SunCalcLonValue      = SunCalcLongitude;
-    SunCalcTZValue       = SunCalcTimeZone;
-    SunCalcYearValue     = SunCalcYear;
-    SunCalcMonthValue    = SunCalcMonth;
-    SunCalcDayValue      = SunCalcDay;
-    SunCalcHourValue     = SunCalcHour;
-    SunCalcMinuteValue   = SunCalcMinute;
-    SunCalcFillSlotValue = SunCalcFillSlot;
 }
 
 FVCCSimPanelPathImageCapture::~FVCCSimPanelPathImageCapture()
@@ -381,39 +428,40 @@ void FVCCSimPanelPathImageCapture::Initialize()
 
 void FVCCSimPanelPathImageCapture::Cleanup()
 {
+    SessionCompleteDelegate.Unbind();
+    if (bAutoCaptureInProgress)
+    {
+        FinishCaptureSession(false);
+    }
+    bDatasetCaptureInProgress = false;
+    bBatchCapture = false;
+    LightingCaptureQueue.Reset();
+
+    HidePathVisualization();
     LightingManager.Reset();
+    SurveyScopeComboBox.Reset();
+    VisualizePathButton.Reset();
+    AutoCaptureButton.Reset();
+    CaptureDatasetButton.Reset();
+    OutputDirTextBox.Reset();
+    SceneNameTextBox.Reset();
+}
 
-    // Clear timer if active
-    if (GEditor && bAutoCaptureInProgress)
+void FVCCSimPanelPathImageCapture::OnMapChanged()
+{
+    if (bAutoCaptureInProgress)
     {
-        GEditor->GetTimerManager()->ClearTimer(AutoCaptureTimerHandle);
-        bAutoCaptureInProgress = false;
+        FinishCaptureSession(false);
     }
-
-    // Clean up path visualization
-    if (GEditor && GEditor->GetEditorWorldContext().World())
+    bDatasetCaptureInProgress = false;
+    bBatchCapture = false;
+    LightingCaptureQueue.Reset();
+    SyncDatasetCaptureButtonStyle();
+    PathVisualizationActor.Reset();
+    bPathVisualized = false;
+    if (VisualizePathButton.IsValid())
     {
-        UWorld* World = GEditor->GetEditorWorldContext().World();
-        
-        // Clean up any PathVisualization actors
-        for (TActorIterator<AActor> ActorIterator(World); ActorIterator; ++ActorIterator)
-        {
-            AActor* Actor = *ActorIterator;
-            if (Actor && (Actor->GetActorLabel().Contains(TEXT("PathVisualization")) || 
-                         Actor->Tags.Contains(FName("VCCSimPathViz"))))
-            {
-                World->DestroyActor(Actor);
-            }
-        }
-    }
-    
-    if (PathVisualizationActor.IsValid() && GEditor)
-    {
-        if (UWorld* World = GEditor->GetEditorWorldContext().World())
-        {
-            World->DestroyActor(PathVisualizationActor.Get());
-        }
-        PathVisualizationActor.Reset();
+        VisualizePathButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
     }
 }
 
@@ -439,23 +487,10 @@ void FVCCSimPanelPathImageCapture::LoadFromConfigManager()
     OrbitSurveyScope    = FMath::Clamp(Config.SurveyScope, 0, 2);
     OrbitSurveyBuffer   = FMath::Max(0.f, Config.SurveyGroundBuffer);
     bOrbitIncludeOblique = Config.bIncludeOblique;
-    OrbitObliqueRings   = Config.NumObliqueRings;
+    OrbitObliqueRings   = FMath::Clamp(Config.NumObliqueRings, 0, 8);
     bOrbitSideOrbit     = Config.bSideOrbit;
-    CaptureTickInterval = Config.CaptureTickInterval;
-    PoseWarmupFrames    = Config.PoseWarmupFrames;
-
-    OrbitMarginValue         = OrbitMargin;
-    OrbitStartHeightValue    = OrbitStartHeight;
-    OrbitCameraHFOVValue     = OrbitCameraHFOV;
-    OrbitHOverlapValue       = OrbitHOverlap;
-    OrbitVOverlapValue       = OrbitVOverlap;
-    OrbitSurveyOverlapValue  = OrbitSurveyOverlap;
-    OrbitNadirAltValue       = OrbitNadirAlt;
-    OrbitNadirTiltValue      = OrbitNadirTiltAngle;
-    OrbitObliqueRingsValue   = OrbitObliqueRings;
-    OrbitSurveyBufferMValue  = OrbitSurveyBuffer / 100.f;
-    CaptureTickIntervalValue = CaptureTickInterval;
-    PoseWarmupFramesValue    = PoseWarmupFrames;
+    CaptureTickInterval = FMath::Clamp(Config.CaptureTickInterval, 0.05f, 5.f);
+    PoseWarmupFrames    = FMath::Clamp(Config.PoseWarmupFrames, 1, 30);
 
     if (SurveyScopeComboBox.IsValid() && SurveyScopeOptions.IsValidIndex(OrbitSurveyScope))
     {
@@ -490,12 +525,9 @@ void FVCCSimPanelPathImageCapture::LoadFromConfigManager()
 
     for (int32 i = 0; i < NumLightingConditions; ++i)
     {
-        if (Config.LightingElevation.IsValidIndex(i)) LightingElevation[i] = Config.LightingElevation[i];
-        if (Config.LightingAzimuth.IsValidIndex(i))   LightingAzimuth[i]   = Config.LightingAzimuth[i];
+        if (Config.LightingElevation.IsValidIndex(i)) LightingElevation[i] = FMath::Clamp(Config.LightingElevation[i], 0.f, 90.f);
+        if (Config.LightingAzimuth.IsValidIndex(i))   LightingAzimuth[i]   = FMath::Clamp(Config.LightingAzimuth[i], 0.f, 360.f);
         if (Config.LightingSelected.IsValidIndex(i))  bLightingSelected[i] = Config.LightingSelected[i];
-
-        LightingElevationValue[i] = LightingElevation[i];
-        LightingAzimuthValue[i]   = LightingAzimuth[i];
     }
 
     SunCalcLatitude  = Config.SunCalcLatitude;
@@ -506,17 +538,7 @@ void FVCCSimPanelPathImageCapture::LoadFromConfigManager()
     SunCalcDay       = Config.SunCalcDay;
     SunCalcHour      = Config.SunCalcHour;
     SunCalcMinute    = Config.SunCalcMinute;
-    SunCalcFillSlot  = Config.SunCalcFillSlot;
-
-    SunCalcLatValue      = SunCalcLatitude;
-    SunCalcLonValue      = SunCalcLongitude;
-    SunCalcTZValue       = SunCalcTimeZone;
-    SunCalcYearValue     = SunCalcYear;
-    SunCalcMonthValue    = SunCalcMonth;
-    SunCalcDayValue      = SunCalcDay;
-    SunCalcHourValue     = SunCalcHour;
-    SunCalcMinuteValue   = SunCalcMinute;
-    SunCalcFillSlotValue = SunCalcFillSlot;
+    SunCalcFillSlot  = FMath::Clamp(Config.SunCalcFillSlot, 1, NumLightingConditions);
 }
 
 void FVCCSimPanelPathImageCapture::SaveToConfigManager() const
@@ -570,12 +592,13 @@ void FVCCSimPanelPathImageCapture::SaveToConfigManager() const
 
 FReply FVCCSimPanelPathImageCapture::OnGeneratePosesClicked()
 {
-    if (bGenerationInProgress) return FReply::Handled();
+    if (bGenerationInProgress || bAutoCaptureInProgress || bDatasetCaptureInProgress)
+    {
+        return FReply::Handled();
+    }
 
     bGenerationInProgress = true;
     HidePathVisualization();
-    bPathVisualized = false;
-    bPathNeedsUpdate = false;
 
     GeneratePosesAroundTarget();
     return FReply::Handled();
@@ -725,10 +748,14 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
     TWeakObjectPtr<AFlashPawn> FlashPawnWeak = SelectionManager.Pin()->GetSelectedFlashPawn();
     TWeakObjectPtr<AVCCSimLookAtPath> LookAtWeak  = SelectionManager.Pin()->GetSelectedLookAtPath();
     
+    TWeakPtr<FVCCSimPanelPathImageCapture> WeakSelf = AsShared();
     PathGenerator->GenerateConformalOrbit(Params, FPathGenerator::FOnPathGenerated::CreateLambda(
-        [this, FlashPawnWeak, LookAtWeak](const FPathGenerator::FGeneratedPath& Path)
+        [WeakSelf, FlashPawnWeak, LookAtWeak](const FPathGenerator::FGeneratedPath& Path)
         {
-            bGenerationInProgress = false;
+            TSharedPtr<FVCCSimPanelPathImageCapture> Self = WeakSelf.Pin();
+            if (!Self.IsValid()) return;
+
+            Self->bGenerationInProgress = false;
             if (!FlashPawnWeak.IsValid())
             {
                 UE_LOG(LogPathImageCapture, Warning, TEXT("FlashPawn became invalid after path generation."));
@@ -746,6 +773,7 @@ void FVCCSimPanelPathImageCapture::GeneratePosesAroundTarget()
             FlashPawnWeak->Modify();
             FlashPawnWeak->SetPathPanel(Path.Positions, Path.Rotations);
             FlashPawnWeak->MoveTo(0);
+            Self->bPathNeedsUpdate = false;
 
             // The capture path lives in the FlashPawn (PendingPositions). The LookAtPath
             // spline is NOT consumed by capture (GetSamplePoses has no callers), and writing
@@ -860,19 +888,17 @@ void FVCCSimPanelPathImageCapture::LoadPredefinedPose()
                 
                 if (Positions.Num() > 0 && Positions.Num() == Rotations.Num())
                 {
-                    // Set the path on the FlashPawn
+                    // poses.txt stores camera poses (SaveGeneratedPose applied camera local transform);
+                    // invert it so FlashPawn's PendingPositions hold pawn poses without double-offset.
+                    InvertCameraLocalTransform(SelectedFlashPawn.Get(), Positions, Rotations);
+
                     SelectedFlashPawn->Modify();
                     SelectedFlashPawn->SetPathPanel(Positions, Rotations);
-                    
-                    // Clean up any existing visualization
+
                     HidePathVisualization();
-                    
-                    // Allow path visualization after loading
-                    bPathVisualized = false;
                     bPathNeedsUpdate = false;
-                    
-                    UE_LOG(LogPathImageCapture, Log, TEXT("Successfully loaded %d "
-                                              "poses from file"), Positions.Num());
+
+                    UE_LOG(LogPathImageCapture, Log, TEXT("Successfully loaded %d poses from file"), Positions.Num());
                 }
                 else
                 {
@@ -947,6 +973,7 @@ void FVCCSimPanelPathImageCapture::SaveGeneratedPose()
             WriteIntrinsicsJsonFromFlashPawn(SelectedFlashPawn.Get(), OutDir);
             WriteLightingJsonFromWorld(
                 GEditor ? GEditor->GetEditorWorldContext().World() : nullptr,
+                SelectedFlashPawn.Get(),
                 OutDir);
         }
     }
@@ -964,7 +991,8 @@ void FVCCSimPanelPathImageCapture::WritePosesToFile(
     FileContent += TEXT("# Quaternion order: [x, y, z, w] (UE format, scalar last)\n");
     FileContent += TEXT("# Timestamp: Sequential pseudo timestamps for pose ordering\n");
 
-    for (int32 i = 0; i < Positions.Num(); ++i)
+    const int32 Count = FMath::Min(Positions.Num(), Rotations.Num());
+    for (int32 i = 0; i < Count; ++i)
     {
         const FQuat Quat = Rotations[i].Quaternion();
         FileContent += FString::Printf(
@@ -1046,8 +1074,15 @@ void FVCCSimPanelPathImageCapture::UpdatePathVisualization()
     // regenerating without this leaves the old ones stacked in the world until the next Hide.
     HidePathVisualization();
 
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    if (!World)
+    {
+        bPathVisualized = false;
+        return;
+    }
+
     PathVisualizationActor = UTrajectoryViewer::GenerateVisibleElements(
-        GEditor->GetEditorWorldContext().World(),
+        World,
         Positions,
         Rotations,
         5.f,     // Path width
@@ -1106,6 +1141,12 @@ void FVCCSimPanelPathImageCapture::HidePathVisualization()
         }
         PathVisualizationActor.Reset();
     }
+
+    bPathVisualized = false;
+    if (VisualizePathButton.IsValid())
+    {
+        VisualizePathButton->SetButtonStyle(&FVCCSimUIHelpers::GetPrimaryButtonStyle());
+    }
 }
 
 // ============================================================================
@@ -1114,16 +1155,29 @@ void FVCCSimPanelPathImageCapture::HidePathVisualization()
 
 FReply FVCCSimPanelPathImageCapture::OnCaptureImagesClicked()
 {
+    if (bAutoCaptureInProgress || bDatasetCaptureInProgress)
+    {
+        return FReply::Handled();
+    }
+
     AFlashPawn* Pawn = SelectionManager.IsValid()
         ? SelectionManager.Pin()->GetSelectedFlashPawn().Get()
         : nullptr;
-    const bool bLockViewport = !bAutoCaptureInProgress && ImageCaptureService.IsValid() && Pawn != nullptr;
+    const bool bLockViewport = ImageCaptureService.IsValid() && Pawn != nullptr;
     const bool bChanged = EnsureGameView();
     if (bLockViewport)
     {
         ImageCaptureService->BeginViewportCaptureSession(Pawn);
     }
+
+    // Use a fresh timestamped folder for each standalone "Capture Pose" click so repeated
+    // test shots do not silently overwrite the first folder or inherit stale session state.
+    SaveDirectory = GetVCCSimOutputRoot() / TEXT("VCCSimCaptures") / GetTimestampedFilename();
+    IFileManager::Get().MakeDirectory(*SaveDirectory, true);
+    bSessionRgbOnly = false;
     CaptureImageFromCurrentPose();
+    SaveDirectory.Empty();
+
     if (bLockViewport)
     {
         ImageCaptureService->EndViewportCaptureSession();
@@ -1191,8 +1245,9 @@ bool FVCCSimPanelPathImageCapture::CanRunDatasetCapture(FString& OutReason) cons
 
 FString FVCCSimPanelPathImageCapture::ComputePathPoseKey() const
 {
-    if (!SelectionManager.IsValid()) return FString();
-    TWeakObjectPtr<AFlashPawn> Pawn = SelectionManager.Pin()->GetSelectedFlashPawn();
+    TSharedPtr<FVCCSimPanelSelection> SM = SelectionManager.Pin();
+    if (!SM.IsValid()) return FString();
+    TWeakObjectPtr<AFlashPawn> Pawn = SM->GetSelectedFlashPawn();
     if (!Pawn.IsValid() || Pawn->GetPoseCount() <= 0) return FString();
 
     TArray<FVector> Positions;
@@ -1200,7 +1255,31 @@ FString FVCCSimPanelPathImageCapture::ComputePathPoseKey() const
     Pawn->GetCurrentPath(Positions, Rotations);
     ApplyCameraLocalTransform(Pawn.Get(), Positions, Rotations);
 
-    FString Canon = FString::Printf(TEXT("n=%d"), Positions.Num());
+    FString Canon = FString::Printf(TEXT("v2;n=%d"), Positions.Num());
+
+    // Include camera resolution, FOV, SSAA factor, and enabled lighting-independent GT channels
+    // so changing resolution, SSAA, FOV, or GT channel selection never reuses mismatched GT files.
+    auto AppendChannelSig = [&Canon, PawnPtr = Pawn.Get()]<typename TComp>(const TCHAR* Tag, bool bEnabled)
+    {
+        if (!bEnabled) return;
+        TArray<TComp*> Cams;
+        PawnPtr->GetComponents<TComp>(Cams);
+        for (int32 i = 0; i < Cams.Num(); ++i)
+        {
+            const TComp* C = Cams[i];
+            if (!C) continue;
+            const int32 Idx = C->GetSensorIndex() >= 0 ? C->GetSensorIndex() : i;
+            const std::pair<int32, int32> Sz = C->GetImageSize();
+            Canon += FString::Printf(TEXT("|%s:%d=%dx%d@%.2f:s%d"),
+                Tag, Idx, Sz.first, Sz.second, C->FOV, C->GetSSAAFactor());
+        }
+    };
+    AppendChannelSig.template operator()<URGBCameraComponent>(TEXT("rgb"), SM->IsUsingRGBCamera() && SM->HasRGBCamera());
+    AppendChannelSig.template operator()<UNormalCameraComponent>(TEXT("norm"), SM->IsUsingNormalCamera() && SM->HasNormalCamera());
+    AppendChannelSig.template operator()<UBaseColorCameraComponent>(TEXT("bc"), SM->IsUsingBaseColorCamera() && SM->HasBaseColorCamera());
+    AppendChannelSig.template operator()<UBaseColorLinearCameraComponent>(TEXT("bclin"), SM->IsUsingBaseColorLinearCamera() && SM->HasBaseColorLinearCamera());
+    AppendChannelSig.template operator()<UMaterialPropertiesCameraComponent>(TEXT("mat"), SM->IsUsingMaterialPropertiesCamera() && SM->HasMaterialPropertiesCamera());
+
     for (int32 i = 0; i < Positions.Num(); ++i)
     {
         const FVector& P = Positions[i];
@@ -1254,7 +1333,7 @@ bool FVCCSimPanelPathImageCapture::StartCaptureSession(
     WritePosesToFile(Positions, Rotations, SaveDirectory / TEXT("poses.txt"));
     WriteIntrinsicsJsonFromFlashPawn(SelectedFlashPawn.Get(), SaveDirectory);
     UWorld* CaptureWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-    WriteLightingJsonFromWorld(CaptureWorld, SaveDirectory);
+    WriteLightingJsonFromWorld(CaptureWorld, SelectedFlashPawn.Get(), SaveDirectory);
 
     const FString SkyExrPath = SaveDirectory / TEXT("sky.exr");
     if (CaptureWorld && IFileManager::Get().FileSize(*SkyExrPath) <= 0)
@@ -1310,12 +1389,27 @@ bool FVCCSimPanelPathImageCapture::StartCaptureSession(
     SelectedFlashPawn->MoveTo(ResumeStartIndex);
 
     // Set up a timer to check if the FlashPawn is ready for capture
-    GEditor->GetTimerManager()->SetTimer(
-        AutoCaptureTimerHandle,
-        FTimerDelegate::CreateLambda([this]() { TickCaptureSession(); }),
-        CaptureTickInterval,
-        true
-    );
+    if (GEditor)
+    {
+        TWeakPtr<FVCCSimPanelPathImageCapture> WeakSelf = AsShared();
+        GEditor->GetTimerManager()->SetTimer(
+            AutoCaptureTimerHandle,
+            FTimerDelegate::CreateLambda([WeakSelf]()
+            {
+                if (TSharedPtr<FVCCSimPanelPathImageCapture> Self = WeakSelf.Pin())
+                {
+                    Self->TickCaptureSession();
+                }
+            }),
+            CaptureTickInterval,
+            true
+        );
+    }
+
+    if (AutoCaptureButton.IsValid())
+    {
+        AutoCaptureButton->SetButtonStyle(&FVCCSimUIHelpers::GetDangerButtonStyle());
+    }
 
     return true;
 }
@@ -1364,23 +1458,46 @@ void FVCCSimPanelPathImageCapture::TickCaptureSession()
             return;
         }
 
-        // Per-pose warm-up: after the camera jumps to a pose, the SceneCapture channels (BaseColor /
-        // Normal / Depth / MaterialProperties) need a few throwaway renders for temporal occlusion
-        // culling / Lumen / exposure history to converge — otherwise they capture stale or incomplete.
-        // Direct-viewport RGB does its own warm-up draws inside CaptureRGBFromViewport; both use the same
-        // PoseWarmupFrames count.
+        // Per-pose warm-up: only warm up SceneCapture cameras that are actually active for this
+        // capture session (avoids allocating/rendering disabled channels or skipped GT channels when
+        // bSessionRgbOnly is true; direct-viewport RGB warms up inside CaptureRGBFromViewport).
         if (PoseWarmupRemaining > 0)
         {
-            TArray<UCameraBaseComponent*> Cameras;
-            SelectedFlashPawn->GetComponents<UCameraBaseComponent>(Cameras);
-            for (UCameraBaseComponent* Camera : Cameras)
+            TSharedPtr<FVCCSimPanelSelection> SM = SelectionManager.Pin();
+            if (SM.IsValid())
             {
-                if (Camera)
+                auto WarmupType = [Pawn = SelectedFlashPawn.Get()]<typename TComp>(bool bActive)
                 {
-                    Camera->WarmupCapture();
+                    if (!bActive) return;
+                    TArray<TComp*> Cams;
+                    Pawn->GetComponents<TComp>(Cams);
+                    for (TComp* Cam : Cams)
+                    {
+                        if (Cam) Cam->WarmupCapture();
+                    }
+                };
+                WarmupType.template operator()<URGBCameraComponent>(SM->IsUsingRGBCamera() && SM->HasRGBCamera() && SM->ShouldUseRGBCameraClass());
+                WarmupType.template operator()<URGBLinearCameraComponent>(SM->IsUsingRGBLinearCamera() && SM->HasRGBLinearCamera());
+                WarmupType.template operator()<UShadingCameraComponent>(SM->IsUsingShadingCamera() && SM->HasShadingCamera());
+                WarmupType.template operator()<UDepthCameraComponent>(SM->IsUsingDepthCamera() && SM->HasDepthCamera());
+                WarmupType.template operator()<USegCameraComponent>(SM->IsUsingSegmentationCamera() && SM->HasSegmentationCamera());
+                if (!bSessionRgbOnly)
+                {
+                    WarmupType.template operator()<UNormalCameraComponent>(SM->IsUsingNormalCamera() && SM->HasNormalCamera());
+                    WarmupType.template operator()<UBaseColorCameraComponent>(SM->IsUsingBaseColorCamera() && SM->HasBaseColorCamera());
+                    WarmupType.template operator()<UBaseColorLinearCameraComponent>(SM->IsUsingBaseColorLinearCamera() && SM->HasBaseColorLinearCamera());
+                    WarmupType.template operator()<UMaterialPropertiesCameraComponent>(SM->IsUsingMaterialPropertiesCamera() && SM->HasMaterialPropertiesCamera());
                 }
             }
             --PoseWarmupRemaining;
+            return;
+        }
+
+        // Backpressure: cap queued readbacks + disk-save tasks so high-res captures at short tick
+        // intervals cannot accumulate unbounded full-resolution image copies in RAM.
+        constexpr int32 MaxInFlightCaptureJobs = 12;
+        if (ImageCaptureService->GetInFlightCount() >= MaxInFlightCaptureJobs)
+        {
             return;
         }
 
@@ -1450,11 +1567,21 @@ void FVCCSimPanelPathImageCapture::FinishCaptureSession(bool bSuccess)
     Delegate.ExecuteIfBound(bSuccess);
 }
 
-void FVCCSimPanelPathImageCapture::StartAutoCapture()
+bool FVCCSimPanelPathImageCapture::StartAutoCapture()
 {
     const FString TargetDirectory =
         GetVCCSimOutputRoot() / TEXT("VCCSimCaptures") / GetTimestampedFilename();
-    StartCaptureSession(TargetDirectory, false, FOnCaptureSessionComplete());
+    return StartCaptureSession(TargetDirectory, false, FOnCaptureSessionComplete());
+}
+
+void FVCCSimPanelPathImageCapture::SyncDatasetCaptureButtonStyle()
+{
+    if (CaptureDatasetButton.IsValid())
+    {
+        CaptureDatasetButton->SetButtonStyle(bDatasetCaptureInProgress
+            ? &FVCCSimUIHelpers::GetDangerButtonStyle()
+            : &FVCCSimUIHelpers::GetSuccessButtonStyle());
+    }
 }
 
 void FVCCSimPanelPathImageCapture::StopAutoCapture()
@@ -1563,24 +1690,29 @@ FReply FVCCSimPanelPathImageCapture::OnCalculateSunPositionClicked()
 
 FReply FVCCSimPanelPathImageCapture::OnFillFromSunPositionClicked()
 {
-    int32 SlotIdx = FMath::Clamp(SunCalcFillSlot - 1, 0, NumLightingConditions - 1);
-    LightingElevation[SlotIdx]      = SunCalcElevation;
-    LightingAzimuth[SlotIdx]        = SunCalcAzimuth;
-    LightingElevationValue[SlotIdx] = SunCalcElevation;
-    LightingAzimuthValue[SlotIdx]   = SunCalcAzimuth;
+    FVCCSimSunPositionHelper::FSunParams Params;
+    Params.Latitude  = SunCalcLatitude;
+    Params.Longitude = SunCalcLongitude;
+    Params.TimeZone  = SunCalcTimeZone;
+    Params.Year      = SunCalcYear;
+    Params.Month     = SunCalcMonth;
+    Params.Day       = SunCalcDay;
+    Params.Hour      = SunCalcHour;
+    Params.Minute    = SunCalcMinute;
 
-    if (LightingElevationSpinBox[SlotIdx].IsValid())
-    {
-        LightingElevationSpinBox[SlotIdx]->Invalidate(EInvalidateWidgetReason::Paint);
-    }
-    if (LightingAzimuthSpinBox[SlotIdx].IsValid())
-    {
-        LightingAzimuthSpinBox[SlotIdx]->Invalidate(EInvalidateWidgetReason::Paint);
-    }
+    float Elev = 0.f, Az = 0.f;
+    FVCCSimSunPositionHelper::Calculate(Params, Elev, Az);
+    SunCalcElevation = Elev;
+    SunCalcAzimuth   = Az;
+
+    const int32 SlotIdx = FMath::Clamp(SunCalcFillSlot - 1, 0, NumLightingConditions - 1);
+    LightingElevation[SlotIdx] = FMath::Clamp(SunCalcElevation, 0.f, 90.f);
+    LightingAzimuth[SlotIdx]   = FMath::Fmod(FMath::Fmod(SunCalcAzimuth, 360.f) + 360.f, 360.f);
+    SaveToConfigManager();
 
     UE_LOG(LogPathImageCapture, Log,
         TEXT("Sun position filled into slot %d: Elevation=%.1f°  Azimuth=%.1f°"),
-        SunCalcFillSlot, SunCalcElevation, SunCalcAzimuth);
+        SlotIdx + 1, LightingElevation[SlotIdx], LightingAzimuth[SlotIdx]);
 
     return FReply::Handled();
 }
@@ -1606,6 +1738,29 @@ FString FVCCSimPanelPathImageCapture::MakeNextCaptureDirectory() const
         Candidate = Root / FString::Printf(TEXT("capture_%s_%d"), *Timestamp, Suffix);
     }
     return FileManager.DirectoryExists(*Candidate) ? FString() : Candidate;
+}
+
+FCaptureSessionCheckpoint FVCCSimPanelPathImageCapture::BuildCaptureCheckpoint(const FString& InBatchTimestamp) const
+{
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+    FCaptureSessionCheckpoint Cp;
+    Cp.CapturesRoot        = GetDatasetCapturesRoot();
+    Cp.BatchTimestamp      = InBatchTimestamp;
+    Cp.PoseKey             = ComputePathPoseKey();
+    Cp.SceneKey            = FGTMaterialExporter::ComputeSceneSignature(World);
+    Cp.bOutputMesh         = bOutputMesh;
+    Cp.GTTextureResolution = GTTextureResolution;
+    Cp.bUseCaptureReuse    = bUseCaptureReuse;
+    Cp.SceneName           = SceneName;
+    if (TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin())
+    {
+        Cp.TargetLabels = Sel->GetEnabledTargetActorLabels();
+        if (AFlashPawn* Pawn = Sel->GetSelectedFlashPawn().Get())
+        {
+            Pawn->GetCurrentPath(Cp.PathPositions, Cp.PathRotations);
+        }
+    }
+    return Cp;
 }
 
 FReply FVCCSimPanelPathImageCapture::OnCaptureDatasetClicked()
@@ -1656,18 +1811,28 @@ FReply FVCCSimPanelPathImageCapture::OnCaptureDatasetClicked()
         Entry.GtMaterialsOwner = (bUseCaptureReuse && !GtMatKey.IsEmpty())
             ? Manifest.FindGtMaterialsOwner(GtMatKey) : FString();
 
+        bool bRecordManifest = false;
         if (!Entry.GtMaterialsOwner.IsEmpty())
         {
             UE_LOG(LogPathImageCapture, Log,
                 TEXT("Mesh-only: gt_materials reused from %s (manifest reference)"), *Entry.GtMaterialsOwner);
+            bRecordManifest = true;
         }
-        else if (!StartGTMaterialExport(MeshOnlyDir / TEXT("gt_materials")))
+        else if (StartGTMaterialExport(MeshOnlyDir / TEXT("gt_materials")))
         {
-            UE_LOG(LogPathImageCapture, Warning, TEXT("Mesh-only gt_materials export could not start"));
+            bRecordManifest = true;
+        }
+        else
+        {
+            UE_LOG(LogPathImageCapture, Warning,
+                TEXT("Mesh-only gt_materials export failed or was cancelled; not registering reuse owner."));
         }
 
-        Manifest.AddOrUpdate(FPaths::GetCleanFilename(MeshOnlyDir), Entry);
-        Manifest.Save();
+        if (bRecordManifest)
+        {
+            Manifest.AddOrUpdate(FPaths::GetCleanFilename(MeshOnlyDir), Entry);
+            Manifest.Save();
+        }
         return FReply::Handled();
     }
 
@@ -1688,39 +1853,21 @@ FReply FVCCSimPanelPathImageCapture::OnCaptureDatasetClicked()
         BatchCaptureTimestamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
         bBatchCapture = true;
         bDatasetCaptureInProgress = true;
+        SyncDatasetCaptureButtonStyle();
 
         // Resume checkpoint: record every planned lighting window up front so an interrupted run
         // (Stop or editor crash) can be continued from <captures>/capture_session.json.
+        ActiveCheckpoint = BuildCaptureCheckpoint(BatchCaptureTimestamp);
+        for (int32 Slot : LightingCaptureQueue)
         {
-            UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-            ActiveCheckpoint = FCaptureSessionCheckpoint();
-            ActiveCheckpoint.CapturesRoot       = GetDatasetCapturesRoot();
-            ActiveCheckpoint.BatchTimestamp     = BatchCaptureTimestamp;
-            ActiveCheckpoint.PoseKey            = ComputePathPoseKey();
-            ActiveCheckpoint.SceneKey           = FGTMaterialExporter::ComputeSceneSignature(World);
-            ActiveCheckpoint.bOutputMesh        = bOutputMesh;
-            ActiveCheckpoint.GTTextureResolution= GTTextureResolution;
-            ActiveCheckpoint.bUseCaptureReuse   = bUseCaptureReuse;
-            ActiveCheckpoint.SceneName          = SceneName;
-            if (TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin())
-            {
-                ActiveCheckpoint.TargetLabels = Sel->GetEnabledTargetActorLabels();
-                if (AFlashPawn* Pawn = Sel->GetSelectedFlashPawn().Get())
-                {
-                    Pawn->GetCurrentPath(ActiveCheckpoint.PathPositions, ActiveCheckpoint.PathRotations);
-                }
-            }
-            for (int32 Slot : LightingCaptureQueue)
-            {
-                FCaptureWindow W;
-                W.Slot      = Slot;
-                W.Elevation = LightingElevation[Slot];
-                W.Azimuth   = LightingAzimuth[Slot];
-                W.DirName   = FString::Printf(TEXT("capture_%s_L%d"), *BatchCaptureTimestamp, Slot + 1);
-                ActiveCheckpoint.Windows.Add(W);
-            }
-            ActiveCheckpoint.Save();
+            FCaptureWindow W;
+            W.Slot      = Slot;
+            W.Elevation = LightingElevation[Slot];
+            W.Azimuth   = LightingAzimuth[Slot];
+            W.DirName   = FString::Printf(TEXT("capture_%s_L%d"), *BatchCaptureTimestamp, Slot + 1);
+            ActiveCheckpoint.Windows.Add(W);
         }
+        ActiveCheckpoint.Save();
 
         UE_LOG(LogPathImageCapture, Log,
             TEXT("Batch dataset capture: %d selected lighting conditions"), LightingCaptureQueue.Num());
@@ -1735,39 +1882,23 @@ FReply FVCCSimPanelPathImageCapture::OnCaptureDatasetClicked()
         return FReply::Handled();
     }
 
-    // Resume checkpoint for the single (no-lighting) capture: one window, Slot -1 (no lighting to
-    // re-apply on resume — it captures under whatever lighting is currently in the level).
+    // Resume checkpoint for the single (no-lighting) capture: one window, Slot -1.
+    ActiveCheckpoint = BuildCaptureCheckpoint(FString());
     {
-        UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-        ActiveCheckpoint = FCaptureSessionCheckpoint();
-        ActiveCheckpoint.CapturesRoot       = GetDatasetCapturesRoot();
-        ActiveCheckpoint.BatchTimestamp.Empty();
-        ActiveCheckpoint.PoseKey            = ComputePathPoseKey();
-        ActiveCheckpoint.SceneKey           = FGTMaterialExporter::ComputeSceneSignature(World);
-        ActiveCheckpoint.bOutputMesh        = bOutputMesh;
-        ActiveCheckpoint.GTTextureResolution= GTTextureResolution;
-        ActiveCheckpoint.bUseCaptureReuse   = bUseCaptureReuse;
-        ActiveCheckpoint.SceneName          = SceneName;
-        if (TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin())
-        {
-            ActiveCheckpoint.TargetLabels = Sel->GetEnabledTargetActorLabels();
-            if (AFlashPawn* Pawn = Sel->GetSelectedFlashPawn().Get())
-            {
-                Pawn->GetCurrentPath(ActiveCheckpoint.PathPositions, ActiveCheckpoint.PathRotations);
-            }
-        }
         FCaptureWindow W;
         W.Slot    = -1;
         W.DirName = FPaths::GetCleanFilename(CaptureDir);
         ActiveCheckpoint.Windows.Add(W);
-        ActiveCheckpoint.Save();
     }
+    ActiveCheckpoint.Save();
 
     bDatasetCaptureInProgress = true;
+    SyncDatasetCaptureButtonStyle();
 
     if (!DecideAndStartCapture(CaptureDir))
     {
         bDatasetCaptureInProgress = false;
+        SyncDatasetCaptureButtonStyle();
         FCaptureSessionCheckpoint::Clear(GetDatasetCapturesRoot());
         FVCCSimUIHelpers::ShowNotification(TEXT("Failed to start dataset capture."), true);
         return FReply::Handled();
@@ -1812,9 +1943,12 @@ bool FVCCSimPanelPathImageCapture::DecideAndStartCapture(const FString& CaptureD
         CaptureDir,
         bRgbOnly,
         FOnCaptureSessionComplete::CreateLambda(
-            [this, CaptureDir](bool bSuccess)
+            [WeakSelf = TWeakPtr<FVCCSimPanelPathImageCapture>(AsShared()), CaptureDir](bool bSuccess)
             {
-                OnDatasetCaptureFinished(bSuccess, CaptureDir);
+                if (TSharedPtr<FVCCSimPanelPathImageCapture> Self = WeakSelf.Pin())
+                {
+                    Self->OnDatasetCaptureFinished(bSuccess, CaptureDir);
+                }
             }));
 
     if (bStarted)
@@ -1848,17 +1982,15 @@ void FVCCSimPanelPathImageCapture::StartNextBatchCapture()
     {
         bBatchCapture = false;
         bDatasetCaptureInProgress = false;
+        SyncDatasetCaptureButtonStyle();
         return;
     }
 
     const int32 Slot = LightingCaptureQueue[0];
     LightingCaptureQueue.RemoveAt(0);
 
-    // Apply the lighting recorded for this slot in the active checkpoint, so a resumed run reproduces
-    // the exact lighting the window was started with even if the panel's slot values changed since.
-    // During a fresh run the checkpoint mirrors the panel, so this is equivalent. Falls back to panel.
-    float Elev = LightingElevation[Slot];
-    float Az   = LightingAzimuth[Slot];
+    float Elev = (Slot >= 0 && Slot < NumLightingConditions) ? LightingElevation[Slot] : 45.f;
+    float Az   = (Slot >= 0 && Slot < NumLightingConditions) ? LightingAzimuth[Slot]   : 180.f;
     for (const FCaptureWindow& W : ActiveCheckpoint.Windows)
     {
         if (W.Slot == Slot) { Elev = W.Elevation; Az = W.Azimuth; break; }
@@ -1871,32 +2003,32 @@ void FVCCSimPanelPathImageCapture::StartNextBatchCapture()
     const FString CaptureDir = GetDatasetCapturesRoot()
         / FString::Printf(TEXT("capture_%s_L%d"), *BatchCaptureTimestamp, Slot + 1);
 
+    SyncDatasetCaptureButtonStyle();
     if (!DecideAndStartCapture(CaptureDir))
     {
         bBatchCapture = false;
         bDatasetCaptureInProgress = false;
         LightingCaptureQueue.Reset();
+        SyncDatasetCaptureButtonStyle();
         FVCCSimUIHelpers::ShowNotification(TEXT("Failed to start dataset capture."), true);
         return;
     }
 
     UE_LOG(LogPathImageCapture, Log,
         TEXT("Batch capture (lighting %d, Elev=%.1f Az=%.1f): %s"),
-        Slot + 1, LightingElevation[Slot], LightingAzimuth[Slot], *CaptureDir);
+        Slot + 1, Elev, Az, *CaptureDir);
 }
 
 void FVCCSimPanelPathImageCapture::OnDatasetCaptureFinished(bool bSuccess, FString CaptureDirectory)
 {
     if (!bSuccess)
     {
-        // Keep the partial output AND the resume checkpoint on disk so the run can be continued via the
-        // Resume button (this is the whole point — a large dataset interrupted by Stop or a crash must
-        // not lose what it already captured). Only the live (in-memory) run state is reset here.
         UE_LOG(LogPathImageCapture, Warning,
             TEXT("Dataset capture stopped or failed; partial output kept for resume: %s"), *CaptureDirectory);
         LightingCaptureQueue.Reset();
         bBatchCapture = false;
         bDatasetCaptureInProgress = false;
+        SyncDatasetCaptureButtonStyle();
         return;
     }
 
@@ -1905,6 +2037,7 @@ void FVCCSimPanelPathImageCapture::OnDatasetCaptureFinished(bool bSuccess, FStri
         FString::Printf(TEXT("Dataset capture complete: %s"), *CaptureDirectory), false);
 
     TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin();
+    bool bGtMatSucceeded = true;
     if (!PendingReuseEntry.GtMaterialsOwner.IsEmpty())
     {
         UE_LOG(LogPathImageCapture, Log,
@@ -1921,7 +2054,10 @@ void FVCCSimPanelPathImageCapture::OnDatasetCaptureFinished(bool bSuccess, FStri
     }
     else if (!StartGTMaterialExport(CaptureDirectory / TEXT("gt_materials")))
     {
-        UE_LOG(LogPathImageCapture, Warning, TEXT("gt_materials export could not start"));
+        bGtMatSucceeded = false;
+        UE_LOG(LogPathImageCapture, Warning,
+            TEXT("gt_materials export failed or was cancelled; clearing GtMaterialsKey so broken export is not reused."));
+        PendingReuseEntry.GtMaterialsKey.Empty();
     }
 
     // Record this capture's reuse relationship (owner refs) for the Python resolve step.
@@ -1949,17 +2085,19 @@ void FVCCSimPanelPathImageCapture::OnDatasetCaptureFinished(bool bSuccess, FStri
     FCaptureSessionCheckpoint::Clear(GetDatasetCapturesRoot());
     ActiveCheckpoint = FCaptureSessionCheckpoint();
     bDatasetCaptureInProgress = false;
+    SyncDatasetCaptureButtonStyle();
 }
 
 bool FVCCSimPanelPathImageCapture::HasResumableCapture() const
 {
     return !bDatasetCaptureInProgress
+        && !bAutoCaptureInProgress
         && FCaptureSessionCheckpoint::Exists(GetDatasetCapturesRoot());
 }
 
 FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
 {
-    if (bDatasetCaptureInProgress)
+    if (bDatasetCaptureInProgress || bAutoCaptureInProgress)
     {
         return FReply::Handled();
     }
@@ -1974,16 +2112,16 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
 
     TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin();
     AFlashPawn* Pawn = Sel.IsValid() ? Sel->GetSelectedFlashPawn().Get() : nullptr;
-    if (!Pawn)
+    if (!Pawn || !Sel->HasAnyActiveCamera())
     {
-        UE_LOG(LogPathImageCapture, Warning, TEXT("Resume: no FlashPawn selected to drive the capture."));
+        const FString Msg = !Pawn
+            ? TEXT("Resume: no FlashPawn selected to drive the capture.")
+            : TEXT("Resume: no active camera enabled in Setup.");
+        UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *Msg);
+        FVCCSimUIHelpers::ShowNotification(Msg, true);
         return FReply::Handled();
     }
 
-    // Restore the recorded path onto the FlashPawn so resume is self-contained even after a crash where
-    // the level (and the pawn's in-memory path) was never saved. The path is the capture target; with it
-    // restored, the pose key matches by construction. (Scene changes are tolerated — only the pose path
-    // is validated; if it still does not match after restore, refuse rather than mix mismatched images.)
     if (Cp.PathPositions.Num() > 0 && Cp.PathPositions.Num() == Cp.PathRotations.Num())
     {
         Pawn->SetPathPanel(Cp.PathPositions, Cp.PathRotations);
@@ -1995,14 +2133,23 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
     const FString CurPoseKey = ComputePathPoseKey();
     if (!Cp.PoseKey.IsEmpty() && CurPoseKey != Cp.PoseKey)
     {
-        UE_LOG(LogPathImageCapture, Warning,
-            TEXT("Resume refused: the FlashPawn path differs from the interrupted capture and could not "
-                 "be restored. Load or regenerate the original path, then Resume."));
+        const FString Msg = TEXT("Resume refused: FlashPawn path or camera config (resolution/SSAA/channels) differs from the interrupted capture.");
+        UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), *Msg);
+        FVCCSimUIHelpers::ShowNotification(Msg, true);
         return FReply::Handled();
     }
 
-    // Log (do not refuse) if the enabled target actors differ from the recorded task — gt_materials
-    // export uses the current selection, so this is worth surfacing.
+    if (UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr)
+    {
+        const FString CurSceneKey = FGTMaterialExporter::ComputeSceneSignature(World);
+        if (!Cp.SceneKey.IsEmpty() && CurSceneKey != Cp.SceneKey)
+        {
+            UE_LOG(LogPathImageCapture, Warning,
+                TEXT("Resume: scene geometry/materials changed since the interrupted capture; continuing with current scene."));
+            FVCCSimUIHelpers::ShowNotification(TEXT("Resume warning: scene changed since interruption."), false);
+        }
+    }
+
     if (Sel.IsValid())
     {
         TArray<FString> CurLabels = Sel->GetEnabledTargetActorLabels();
@@ -2012,12 +2159,10 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
         if (CurLabels != SavedLabels)
         {
             UE_LOG(LogPathImageCapture, Warning,
-                TEXT("Resume: enabled target actors differ from the interrupted capture; "
-                     "gt_materials will use the CURRENT selection."));
+                TEXT("Resume: enabled target actors differ from the interrupted capture; gt_materials will use the CURRENT selection."));
         }
     }
 
-    // Restore run-wide settings from the checkpoint.
     ActiveCheckpoint      = Cp;
     BatchCaptureTimestamp = Cp.BatchTimestamp;
     bOutputMesh           = Cp.bOutputMesh;
@@ -2025,15 +2170,22 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
     bOutputImages         = true;
     if (Cp.GTTextureResolution > 0) GTTextureResolution = Cp.GTTextureResolution;
 
-    // Build the work list: skip windows already fully present on disk; enqueue the rest. A run is
-    // either batch (Slot >= 0 windows) or single (one Slot == -1 window) — never both.
+    // Build work list: a window counts as complete only if images are present AND (when bOutputMesh)
+    // gt_materials/manifest.json exists or is already registered in reuse.json.
+    const FCaptureReuseManifest ExistingManifest = FCaptureReuseManifest::Load(Root);
     LightingCaptureQueue.Reset();
     bool bHasSingle = false;
     FString SingleDir;
     for (const FCaptureWindow& W : Cp.Windows)
     {
         const FString Dir = Root / W.DirName;
-        if (IsCaptureWindowComplete(Dir, W.bRgbOnly))
+        const bool bImagesDone = IsCaptureWindowComplete(Dir, W.bRgbOnly);
+        const FCaptureReuseEntry* ExistingEntry = ExistingManifest.FindEntry(W.DirName);
+        const bool bMeshReused = ExistingEntry && !ExistingEntry->GtMaterialsOwner.IsEmpty();
+        const bool bMeshReady = !bOutputMesh
+            || IFileManager::Get().FileSize(*(Dir / TEXT("gt_materials") / TEXT("manifest.json"))) > 0
+            || bMeshReused;
+        if (bImagesDone && bMeshReady)
         {
             continue;
         }
@@ -2051,6 +2203,7 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
     }
 
     bDatasetCaptureInProgress = true;
+    SyncDatasetCaptureButtonStyle();
     if (LightingCaptureQueue.Num() > 0)
     {
         bBatchCapture = true;
@@ -2065,46 +2218,54 @@ FReply FVCCSimPanelPathImageCapture::OnResumeCaptureClicked()
         if (!DecideAndStartCapture(SingleDir))
         {
             bDatasetCaptureInProgress = false;
+            SyncDatasetCaptureButtonStyle();
             UE_LOG(LogPathImageCapture, Warning, TEXT("Resume: failed to start capture."));
         }
     }
     return FReply::Handled();
 }
 
-bool FVCCSimPanelPathImageCapture::StartGTMaterialExport(const FString& BaseDir)
+bool FVCCSimPanelPathImageCapture::RunGTMaterialExportChecked(
+    const FString& BaseDir, bool bBakedTexturedMesh, bool bShowNotifications)
 {
+    auto ReportError = [bShowNotifications](const TCHAR* Msg)
+    {
+        UE_LOG(LogPathImageCapture, Warning, TEXT("%s"), Msg);
+        if (bShowNotifications)
+        {
+            FVCCSimUIHelpers::ShowNotification(Msg, true);
+        }
+    };
+
     if (GTMaterialExporter.IsValid() && GTMaterialExporter->IsExportInProgress())
     {
-        FVCCSimUIHelpers::ShowNotification(TEXT("GT material export already in progress."), true);
+        ReportError(TEXT("GT material export is already in progress."));
         return false;
     }
     if (OutputDirectory.IsEmpty())
     {
-        FVCCSimUIHelpers::ShowNotification(TEXT("Output directory is not set."), true);
+        ReportError(TEXT("Output directory is not set."));
         return false;
     }
     TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin();
     if (!Sel.IsValid())
     {
-        FVCCSimUIHelpers::ShowNotification(TEXT("Object Selection panel is not available."), true);
+        ReportError(TEXT("Object Selection panel is not available."));
         return false;
     }
     const TArray<FString> ActorLabels = Sel->GetEnabledTargetActorLabels();
     if (ActorLabels.IsEmpty())
     {
-        FVCCSimUIHelpers::ShowNotification(TEXT("No enabled target actors. Add and check actors in the Object Selection panel."), true);
+        ReportError(TEXT("No enabled target actors. Add and check actors in the Object Selection panel."));
         return false;
     }
     UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
     if (!World)
     {
-        FVCCSimUIHelpers::ShowNotification(TEXT("No editor world available."), true);
+        ReportError(TEXT("No editor world available."));
         return false;
     }
 
-    // gt_materials reuse is decided upstream via captures/reuse.json (DecideAndStartCapture):
-    // when reusable, the export is skipped and an owner reference is recorded instead. Reaching
-    // here means this capture is the owner, so always run the full export.
     const FString Signature = FGTMaterialExporter::ComputeSignature(
         World, ActorLabels, SceneName, GTTextureResolution);
 
@@ -2113,53 +2274,30 @@ bool FVCCSimPanelPathImageCapture::StartGTMaterialExport(const FString& BaseDir)
         GTMaterialExporter = MakeShared<FGTMaterialExporter>();
     }
 
-    FVCCSimUIHelpers::ShowNotification(TEXT("Starting GT material export..."));
-    GTMaterialExporter->RunExport(ActorLabels, TArray<FGTFoliageExportEntry>(), World, BaseDir,
-        SceneName, GTTextureResolution, Signature, false, FSimpleDelegate());
-    return true;
+    if (bShowNotifications)
+    {
+        FVCCSimUIHelpers::ShowNotification(TEXT("Starting GT material export..."));
+    }
+    else
+    {
+        UE_LOG(LogPathImageCapture, Log,
+            TEXT("Textured mesh export: %d actor(s), bake %dx%d -> %s"),
+            ActorLabels.Num(), GTTextureResolution, GTTextureResolution, *BaseDir);
+    }
+
+    return GTMaterialExporter->RunExport(ActorLabels, World, BaseDir,
+        SceneName, GTTextureResolution, Signature, bBakedTexturedMesh, FSimpleDelegate());
+}
+
+bool FVCCSimPanelPathImageCapture::StartGTMaterialExport(const FString& BaseDir)
+{
+    return RunGTMaterialExportChecked(BaseDir, /*bBakedTexturedMesh=*/false, /*bShowNotifications=*/true);
 }
 
 FReply FVCCSimPanelPathImageCapture::OnExportTexturedMeshClicked()
 {
-    if (GTMaterialExporter.IsValid() && GTMaterialExporter->IsExportInProgress())
-    {
-        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: an export is already in progress."));
-        return FReply::Handled();
-    }
-    if (OutputDirectory.IsEmpty())
-    {
-        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: output directory is not set."));
-        return FReply::Handled();
-    }
-    TSharedPtr<FVCCSimPanelSelection> Sel = SelectionManager.Pin();
-    const TArray<FString> ActorLabels = Sel.IsValid() ? Sel->GetEnabledTargetActorLabels() : TArray<FString>();
-    if (ActorLabels.IsEmpty())
-    {
-        UE_LOG(LogPathImageCapture, Warning,
-            TEXT("Textured mesh export: no enabled target actors in the Object Selection panel."));
-        return FReply::Handled();
-    }
-    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-    if (!World)
-    {
-        UE_LOG(LogPathImageCapture, Warning, TEXT("Textured mesh export: no editor world available."));
-        return FReply::Handled();
-    }
-
     const FString BaseDir = FPaths::Combine(OutputDirectory, SceneName, TEXT("textured_mesh"));
-    const FString Signature = FGTMaterialExporter::ComputeSignature(
-        World, ActorLabels, SceneName, GTTextureResolution);
-
-    if (!GTMaterialExporter.IsValid())
-    {
-        GTMaterialExporter = MakeShared<FGTMaterialExporter>();
-    }
-
-    UE_LOG(LogPathImageCapture, Log,
-        TEXT("Textured mesh export: %d actor(s), bake %dx%d -> %s"),
-        ActorLabels.Num(), GTTextureResolution, GTTextureResolution, *BaseDir);
-    GTMaterialExporter->RunExport(ActorLabels, TArray<FGTFoliageExportEntry>(), World, BaseDir,
-        SceneName, GTTextureResolution, Signature, true, FSimpleDelegate());
+    RunGTMaterialExportChecked(BaseDir, /*bBakedTexturedMesh=*/true, /*bShowNotifications=*/false);
     return FReply::Handled();
 }
 

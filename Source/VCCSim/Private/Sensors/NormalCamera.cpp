@@ -60,78 +60,70 @@ void UNormalCameraComponent::InitializeRenderTargets()
 {
     const FIntPoint RTSize = GetRenderTargetSize();
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y,
-        PF_FloatRGBA, true);
     RenderTarget->RenderTargetFormat = RTF_RGBA16f;
-    RenderTarget->UpdateResource();
+    RenderTarget->bAutoGenerateMips = false;
+    RenderTarget->InitCustomFormat(RTSize.X, RTSize.Y, PF_FloatRGBA, true);
 }
 
 void UNormalCameraComponent::CaptureNormalScene()
 {
-    if (!CheckComponentAndRenderTarget())
+    RunOnGameThread(this, [](UNormalCameraComponent* Self)
     {
-        UE_LOG(LogNormalCamera, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
-    
-    if (IsInGameThread())
-    {
-        CaptureComponent->CaptureSceneDeferred();
-    }
-    else
-    {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        if (!Self->CheckComponentAndRenderTarget())
         {
-            CaptureComponent->CaptureSceneDeferred();
-        });
-    }
+            UE_LOG(LogNormalCamera, Warning,
+                TEXT("Component or RenderTarget not valid! Try to initialize them."));
+            Self->InitializeRenderTargets();
+            Self->SetCaptureComponent();
+        }
+        if (Self->CaptureComponent)
+        {
+            Self->CaptureComponent->CaptureSceneDeferred();
+        }
+    });
 }
 
 void UNormalCameraComponent::CaptureNormalSceneAndProcess()
 {
-    CaptureNormalScene();
-    ProcessNormalTexture([]()
-    {
-    });
-}
-
-void UNormalCameraComponent::ProcessNormalTexture(TFunction<void()> OnComplete)
-{
-    ProcessNormalTextureTemplate(std::move(OnComplete));    
-}
-
-void UNormalCameraComponent::ProcessNormalTextureParam(
-    TFunction<void(const TArray<FFloat16Color>&)> OnComplete)
-{
-    ProcessNormalTextureTemplate(std::move(OnComplete));
+    AsyncGetNormalImageData([](const TArray<FFloat16Color>&) {});
 }
 
 void UNormalCameraComponent::AsyncGetNormalImageData(
     TFunction<void(const TArray<FFloat16Color>&)> Callback)
 {
-    AsyncTask(ENamedThreads::GameThread,
-        [this, Callback = MoveTemp(Callback)]() mutable {
-            if (!CheckComponentAndRenderTarget())
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<FFloat16Color>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](UNormalCameraComponent* Self)
+        {
+            if (!Self->CheckComponentAndRenderTarget())
             {
-                UE_LOG(LogNormalCamera, Warning, 
+                UE_LOG(LogNormalCamera, Warning,
                     TEXT("Component or RenderTarget not valid! Try to initialize them."));
-                InitializeRenderTargets();
-                SetCaptureComponent();
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
             }
-        
-        CaptureComponent->CaptureScene();
 
-        const int32 W = Width;
-        const int32 H = Height;
-        const int32 SSAA = GetSSAAFactor();
-        EnqueueReadback(
-            [W, H, SSAA, Callback = MoveTemp(Callback)](const void* Mapped, int32 RowPitchInPixels)
+            if (!Self->CaptureComponent)
             {
-                TArray<FFloat16Color> Data;
-                UCameraBaseComponent::CopyOrDownsampleNormalFloat16(Mapped, RowPitchInPixels, W, H, SSAA, Data);
-                Callback(Data);
-            });
-    });
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
+                return;
+            }
+
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            const int32 SSAA = Self->GetSSAAFactor();
+            Self->EnqueueReadback(
+                [W, H, SSAA, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<FFloat16Color> Data;
+                    UCameraBaseComponent::CopyOrDownsampleNormalFloat16(Mapped, RowPitchInPixels, W, H, SSAA, Data);
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
+                });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FFloat16Color>());
+        });
 }

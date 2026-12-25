@@ -25,7 +25,6 @@ DEFINE_LOG_CATEGORY_STATIC(LogSelection, Log, All);
 #include "Selection.h"
 #include "Pawns/FlashPawn.h"
 #include "Pawns/SimLookAtPath.h"
-#include "Sensors/SensorBase.h"
 #include "Sensors/RGBCamera.h"
 #include "Sensors/DepthCamera.h"
 #include "Sensors/SegmentationCamera.h"
@@ -37,10 +36,6 @@ DEFINE_LOG_CATEGORY_STATIC(LogSelection, Log, All);
 #include "Sensors/ShadingCamera.h"
 #include "Utils/GTMaterialExporter.h"
 #include "Utils/VCCSimUIHelpers.h"
-#include "DesktopPlatformModule.h"
-#include "IDesktopPlatform.h"
-#include "Framework/Application/SlateApplication.h"
-#include "Misc/Paths.h"
 #include "Components/MeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -81,11 +76,22 @@ void FVCCSimPanelSelection::Cleanup()
             A->SetIsTemporarilyHiddenInEditor(false);
     HiddenUnmatchedActors.Reset();
 
-    SelectedFlashPawnText.Reset();
-    SelectFlashPawnToggle.Reset();
-    SelectedLookAtText.Reset();
-    SelectLookAtToggle.Reset();
     TargetActorListView.Reset();
+    GroundActorListView.Reset();
+}
+
+void FVCCSimPanelSelection::OnMapChanged()
+{
+    HighlightActor.Reset();
+    HiddenGroundActors.Reset();
+    HiddenUnmatchedActors.Reset();
+    bSelectingFlashPawn = false;
+    bSelectingLookAtPath = false;
+    bIsWarmedUp = false;
+    FPathGenerator::InvalidateBuildingCache();
+    AutoSelectFlashPawn();
+    AutoSelectLookAtPath();
+    RefreshCameraAvailability();
 }
 
 void FVCCSimPanelSelection::HandleActorSelection(AActor* Actor)
@@ -101,17 +107,7 @@ void FVCCSimPanelSelection::HandleActorSelection(AActor* Actor)
         if (FlashPawn)
         {
             SelectedFlashPawn = FlashPawn;
-            if (SelectedFlashPawnText.IsValid())
-            {
-                SelectedFlashPawnText->SetText(FText::FromString(FlashPawn->GetActorLabel()));
-            }
-
             bSelectingFlashPawn = false;
-            if (SelectFlashPawnToggle.IsValid())
-            {
-                SelectFlashPawnToggle->SetIsChecked(ECheckBoxState::Unchecked);
-            }
-
             RefreshCameraAvailability();
             bIsWarmedUp = false;
 
@@ -124,16 +120,7 @@ void FVCCSimPanelSelection::HandleActorSelection(AActor* Actor)
         if (LookAt)
         {
             SelectedLookAtPath = LookAt;
-            if (SelectedLookAtText.IsValid())
-            {
-                SelectedLookAtText->SetText(FText::FromString(LookAt->GetActorLabel()));
-            }
-
             bSelectingLookAtPath = false;
-            if (SelectLookAtToggle.IsValid())
-            {
-                SelectLookAtToggle->SetIsChecked(ECheckBoxState::Unchecked);
-            }
 
             UE_LOG(LogSelection, Log, TEXT("Selected LookAtPath: %s"), *LookAt->GetActorLabel());
         }
@@ -146,9 +133,11 @@ void FVCCSimPanelSelection::HandleActorSelection(AActor* Actor)
 
 void FVCCSimPanelSelection::AutoSelectFlashPawn()
 {
-    UWorld* World = GEditor->GetEditorWorldContext().World();
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
     if (!World)
     {
+        SelectedFlashPawn.Reset();
+        RefreshCameraAvailability();
         return;
     }
 
@@ -168,12 +157,6 @@ void FVCCSimPanelSelection::AutoSelectFlashPawn()
     if (FirstFoundFlashPawn)
     {
         SelectedFlashPawn = FirstFoundFlashPawn;
-
-        if (SelectedFlashPawnText.IsValid())
-        {
-            SelectedFlashPawnText->SetText(FText::FromString(FirstFoundFlashPawn->GetActorLabel()));
-        }
-
         RefreshCameraAvailability();
         bIsWarmedUp = false;
 
@@ -181,19 +164,17 @@ void FVCCSimPanelSelection::AutoSelectFlashPawn()
     }
     else
     {
-        if (SelectedFlashPawnText.IsValid())
-        {
-            SelectedFlashPawnText->SetText(FText::FromString("None selected"));
-        }
+        RefreshCameraAvailability();
         UE_LOG(LogSelection, Log, TEXT("No FlashPawn found in the scene for auto-selection"));
     }
 }
 
 void FVCCSimPanelSelection::AutoSelectLookAtPath()
 {
-    UWorld* World = GEditor->GetEditorWorldContext().World();
+    UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
     if (!World)
     {
+        SelectedLookAtPath.Reset();
         return;
     }
 
@@ -205,19 +186,11 @@ void FVCCSimPanelSelection::AutoSelectLookAtPath()
         if (LookAt && IsValid(LookAt))
         {
             SelectedLookAtPath = LookAt;
-            if (SelectedLookAtText.IsValid())
-            {
-                SelectedLookAtText->SetText(FText::FromString(LookAt->GetActorLabel()));
-            }
             UE_LOG(LogSelection, Log, TEXT("Auto-selected LookAtPath: %s"), *LookAt->GetActorLabel());
             return;
         }
     }
 
-    if (SelectedLookAtText.IsValid())
-    {
-        SelectedLookAtText->SetText(FText::FromString("None selected"));
-    }
     UE_LOG(LogSelection, Log, TEXT("No VCCSimLookAtPath found in the scene for auto-selection"));
 }
 
@@ -479,7 +452,11 @@ FReply FVCCSimPanelSelection::OnHighlightTargetsClicked()
     UMaterialInterface* BaseMat =
         LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
     if (!CubeMesh)
+    {
+        VizActor->Destroy();
+        HighlightActor.Reset();
         return FReply::Handled();
+    }
 
     // One instanced-mesh component per colour (only a handful), each with a coloured material instance.
     TMap<uint32, UInstancedStaticMeshComponent*> ColorISMCs;
@@ -683,6 +660,9 @@ FReply FVCCSimPanelSelection::OnHighlightTargetsClicked()
 
 FReply FVCCSimPanelSelection::OnHideUnmatchedActorsClicked()
 {
+    // Prune stale weak pointers (e.g. deleted actors or previous level) before checking toggle state.
+    HiddenUnmatchedActors.RemoveAll([](const TWeakObjectPtr<AActor>& WA) { return !WA.IsValid(); });
+
     // Toggle: a second click restores everything this tool hid.
     if (HiddenUnmatchedActors.Num() > 0)
     {
@@ -756,6 +736,8 @@ FReply FVCCSimPanelSelection::OnForceRecomputeClicked()
 
 FReply FVCCSimPanelSelection::OnHideGroundActorsClicked()
 {
+    HiddenGroundActors.RemoveAll([](const TWeakObjectPtr<AActor>& WA) { return !WA.IsValid(); });
+
     // Toggle: a second click restores everything this tool hid.
     if (HiddenGroundActors.Num() > 0)
     {
@@ -858,28 +840,18 @@ FReply FVCCSimPanelSelection::OnFixDuplicateLabelsClicked()
 void FVCCSimPanelSelection::OnSelectFlashPawnToggleChanged(ECheckBoxState NewState)
 {
     bSelectingFlashPawn = (NewState == ECheckBoxState::Checked);
-
-    if (bSelectingFlashPawn && bSelectingLookAtPath)
+    if (bSelectingFlashPawn)
     {
         bSelectingLookAtPath = false;
-        if (SelectLookAtToggle.IsValid())
-        {
-            SelectLookAtToggle->SetIsChecked(ECheckBoxState::Unchecked);
-        }
     }
 }
 
 void FVCCSimPanelSelection::OnSelectLookAtToggleChanged(ECheckBoxState NewState)
 {
     bSelectingLookAtPath = (NewState == ECheckBoxState::Checked);
-
-    if (bSelectingLookAtPath && bSelectingFlashPawn)
+    if (bSelectingLookAtPath)
     {
         bSelectingFlashPawn = false;
-        if (SelectFlashPawnToggle.IsValid())
-        {
-            SelectFlashPawnToggle->SetIsChecked(ECheckBoxState::Unchecked);
-        }
     }
 }
 
@@ -1025,11 +997,6 @@ FReply FVCCSimPanelSelection::OnApplyCameraResolutionClicked()
     return FReply::Handled();
 }
 
-void FVCCSimPanelSelection::OnCameraSSAACheckboxChanged(ECheckBoxState NewState)
-{
-    ApplyCameraSSAA(NewState == ECheckBoxState::Checked);
-}
-
 void FVCCSimPanelSelection::ApplyCameraSSAA(bool bEnable)
 {
     bUseCameraSSAA = bEnable;
@@ -1159,6 +1126,7 @@ void FVCCSimPanelSelection::ClearSelections()
     bUseShadingCamera = false;
     bUseRGBCameraClass = false;
     bUseCameraSSAA = true;
+    bIsWarmedUp = false;
 }
 
 bool FVCCSimPanelSelection::HasAnyActiveCamera() const
@@ -1168,6 +1136,10 @@ bool FVCCSimPanelSelection::HasAnyActiveCamera() const
 
 int32 FVCCSimPanelSelection::GetActiveCameraCount() const
 {
+    if (!SelectedFlashPawn.IsValid())
+    {
+        return 0;
+    }
     int32 Count = 0;
     if (bHasRGBCamera && bUseRGBCamera) ++Count;
     if (bHasDepthCamera && bUseDepthCamera) ++Count;

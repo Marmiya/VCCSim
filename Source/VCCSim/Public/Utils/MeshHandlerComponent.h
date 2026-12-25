@@ -59,8 +59,6 @@ private:
 
 	// Game thread update
 	void UpdateMeshInternal();
-	void CalculateVertexNormals(const TArray<FVector>& InVertices,
-		const TArray<int32>& InTriangles, TArray<FVector>& OutNormals);
 
 	UPROPERTY()
 	UMaterialInterface* MeshMaterial;

@@ -26,6 +26,7 @@ struct VCCSIM_API FGLTFMeshData
 
     struct FMaterialTextures
     {
+        FString Name;
         FString BaseColor;
         FString MetallicRoughness;
         FString Normal;

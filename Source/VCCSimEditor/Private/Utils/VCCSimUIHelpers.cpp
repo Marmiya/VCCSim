@@ -147,12 +147,6 @@ const FSlateBrush* FVCCSimUIHelpers::GetPillSuccessBrush()
     return &Brush;
 }
 
-const FSlateBrush* FVCCSimUIHelpers::GetPillAmberBrush()
-{
-    static const FSlateRoundedBoxBrush Brush(SRGB(235, 174, 66, 0.16f), 5.0f, SRGB(235, 174, 66, 0.75f), 1.0f);
-    return &Brush;
-}
-
 const FSlateBrush* FVCCSimUIHelpers::GetPillDisabledBrush()
 {
     static const FSlateRoundedBoxBrush Brush(SRGB(21, 24, 31, 0.7f), 5.0f, SRGB(33, 38, 48, 0.7f), 1.0f);
@@ -216,26 +210,6 @@ const FButtonStyle& FVCCSimUIHelpers::GetChipButtonStyle()
         SRGB(255, 255, 255, 0.06f), SRGB(0, 0, 0, 0.0f),
         SRGB(255, 255, 255, 0.02f), SRGB(0, 0, 0, 0.0f),
         ColorTextPrimary(), 5.0f, 0.0f);
-    return Style;
-}
-
-const FButtonStyle& FVCCSimUIHelpers::GetTabActiveButtonStyle()
-{
-    static const FButtonStyle Style = MakeRoundedButtonStyle(
-        SRGB(36, 44, 58),  SRGB(46, 168, 245, 0.75f),
-        SRGB(42, 52, 68),  SRGB(46, 168, 245, 0.95f),
-        SRGB(32, 39, 52),  SRGB(46, 168, 245, 0.85f),
-        ColorTextPrimary(), 5.0f, 1.0f);
-    return Style;
-}
-
-const FButtonStyle& FVCCSimUIHelpers::GetTabInactiveButtonStyle()
-{
-    static const FButtonStyle Style = MakeRoundedButtonStyle(
-        SRGB(0, 0, 0, 0.0f),    SRGB(0, 0, 0, 0.0f),
-        SRGB(28, 33, 44, 0.85f), SRGB(0, 0, 0, 0.0f),
-        SRGB(22, 26, 35, 0.85f), SRGB(0, 0, 0, 0.0f),
-        ColorTextSecondary(), 5.0f, 0.0f);
     return Style;
 }
 
@@ -443,31 +417,6 @@ TSharedRef<SWidget> FVCCSimUIHelpers::CreateStatusBadge(
         ];
 }
 
-TSharedRef<SWidget> FVCCSimUIHelpers::CreatePropertyRow(
-    const FString& Label,
-    TSharedRef<SWidget> Content,
-    float MinLabelWidth)
-{
-    return SNew(SHorizontalBox)
-        + SHorizontalBox::Slot()
-        .AutoWidth()
-        .VAlign(VAlign_Center)
-        .Padding(FMargin(0.f, 0.f, 8.f, 0.f))
-        [
-            SNew(STextBlock)
-            .Text(FText::FromString(Label))
-            .MinDesiredWidth(MinLabelWidth)
-            .Font(FontLabel())
-            .ColorAndOpacity(ColorTextSecondary())
-        ]
-        + SHorizontalBox::Slot()
-        .FillWidth(1.0f)
-        .VAlign(VAlign_Center)
-        [
-            Content
-        ];
-}
-
 TSharedRef<SWidget> FVCCSimUIHelpers::CreateLabeledField(
     const FString& Label,
     TSharedRef<SWidget> Content,
@@ -508,8 +457,6 @@ TSharedRef<SWidget> FVCCSimUIHelpers::CreateLabeledField(
 
 TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericFieldFloat(
     const FString& Label,
-    TSharedPtr<SNumericEntryBox<float>>& SpinBox,
-    TOptional<float>& Value,
     float& ActualVariable,
     float MinValue,
     float MaxValue,
@@ -519,26 +466,24 @@ TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericFieldFloat(
     TFunction<void(float)> OnCommitOrChange,
     TFunction<bool()> IsEnabledFn)
 {
-    TSharedRef<SNumericEntryBox<float>> Box = SAssignNew(SpinBox, SNumericEntryBox<float>)
+    TSharedRef<SNumericEntryBox<float>> Box = SNew(SNumericEntryBox<float>)
         .MinDesiredValueWidth(40.f)
         .Font(FontLabel())
-        .Value_Lambda([&Value]() { return Value; })
+        .Value_Lambda([&ActualVariable]() { return TOptional<float>(ActualVariable); })
         .MinValue(MinValue)
         .MaxValue(MaxValue)
         .Delta(DeltaValue)
         .AllowSpin(bAllowSpin)
         .IsEnabled_Lambda([IsEnabledFn]() { return !IsEnabledFn || IsEnabledFn(); })
-        .OnValueChanged_Lambda([&Value, &ActualVariable, MinValue, MaxValue, OnCommitOrChange](float NewValue)
+        .OnValueChanged_Lambda([&ActualVariable, MinValue, MaxValue, OnCommitOrChange](float NewValue)
         {
             const float Clamped = FMath::Clamp(NewValue, MinValue, MaxValue);
-            Value = Clamped;
             ActualVariable = Clamped;
             if (OnCommitOrChange) OnCommitOrChange(Clamped);
         })
-        .OnValueCommitted_Lambda([&Value, &ActualVariable, MinValue, MaxValue, OnCommitOrChange](float NewValue, ETextCommit::Type)
+        .OnValueCommitted_Lambda([&ActualVariable, MinValue, MaxValue, OnCommitOrChange](float NewValue, ETextCommit::Type)
         {
             const float Clamped = FMath::Clamp(NewValue, MinValue, MaxValue);
-            Value = Clamped;
             ActualVariable = Clamped;
             if (OnCommitOrChange) OnCommitOrChange(Clamped);
         });
@@ -553,8 +498,6 @@ TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericFieldFloat(
 
 TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericFieldInt(
     const FString& Label,
-    TSharedPtr<SNumericEntryBox<int32>>& SpinBox,
-    TOptional<int32>& Value,
     int32& ActualVariable,
     int32 MinValue,
     int32 MaxValue,
@@ -564,26 +507,24 @@ TSharedRef<SWidget> FVCCSimUIHelpers::CreateNumericFieldInt(
     TFunction<void(int32)> OnCommitOrChange,
     TFunction<bool()> IsEnabledFn)
 {
-    TSharedRef<SNumericEntryBox<int32>> Box = SAssignNew(SpinBox, SNumericEntryBox<int32>)
+    TSharedRef<SNumericEntryBox<int32>> Box = SNew(SNumericEntryBox<int32>)
         .MinDesiredValueWidth(36.f)
         .Font(FontLabel())
-        .Value_Lambda([&Value]() { return Value; })
+        .Value_Lambda([&ActualVariable]() { return TOptional<int32>(ActualVariable); })
         .MinValue(MinValue)
         .MaxValue(MaxValue)
         .Delta(DeltaValue)
         .AllowSpin(bAllowSpin)
         .IsEnabled_Lambda([IsEnabledFn]() { return !IsEnabledFn || IsEnabledFn(); })
-        .OnValueChanged_Lambda([&Value, &ActualVariable, MinValue, MaxValue, OnCommitOrChange](int32 NewValue)
+        .OnValueChanged_Lambda([&ActualVariable, MinValue, MaxValue, OnCommitOrChange](int32 NewValue)
         {
             const int32 Clamped = FMath::Clamp(NewValue, MinValue, MaxValue);
-            Value = Clamped;
             ActualVariable = Clamped;
             if (OnCommitOrChange) OnCommitOrChange(Clamped);
         })
-        .OnValueCommitted_Lambda([&Value, &ActualVariable, MinValue, MaxValue, OnCommitOrChange](int32 NewValue, ETextCommit::Type)
+        .OnValueCommitted_Lambda([&ActualVariable, MinValue, MaxValue, OnCommitOrChange](int32 NewValue, ETextCommit::Type)
         {
             const int32 Clamped = FMath::Clamp(NewValue, MinValue, MaxValue);
-            Value = Clamped;
             ActualVariable = Clamped;
             if (OnCommitOrChange) OnCommitOrChange(Clamped);
         });

@@ -20,6 +20,7 @@
 #include "Dom/JsonValue.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformFilemanager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -72,28 +73,50 @@ void FVCCSimConfigManager::SavePanelConfiguration()
 
 bool FVCCSimConfigManager::LoadPanelConfiguration()
 {
-    bool bLoaded = LoadFromJsonFile();
-    if (bLoaded)
+    return LoadFromJsonFile();
+}
+
+bool FVCCSimConfigManager::WriteJsonObjectAtomically(
+    const TSharedRef<FJsonObject>& Root, const FString& FilePath)
+{
+    FString JsonStr;
+    TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&JsonStr);
+    if (!FJsonSerializer::Serialize(Root, Writer))
     {
-        OnConfigLoaded.Broadcast(*this);
+        return false;
     }
-    return bLoaded;
+
+    IFileManager& FM = IFileManager::Get();
+    const FString ParentDir = FPaths::GetPath(FilePath);
+    if (!ParentDir.IsEmpty())
+    {
+        FM.MakeDirectory(*ParentDir, true);
+    }
+
+    const FString TempPath = FilePath + TEXT(".tmp");
+    if (!FFileHelper::SaveStringToFile(JsonStr, *TempPath))
+    {
+        return false;
+    }
+    return FM.Move(*FilePath, *TempPath, /*Replace=*/true);
 }
 
 // ============================================================================
 // JSON OPERATIONS
 // ============================================================================
 
-void FVCCSimConfigManager::SaveToJsonFile()
+TSharedPtr<FJsonObject> FVCCSimConfigManager::BuildContentJson() const
 {
-    const FString ConfigPath = GetConfigFilePath();
-
     TSharedPtr<FJsonObject> RootObject = MakeShareable(new FJsonObject);
 
     // Save panel states
     TSharedPtr<FJsonObject> PanelStatesJson = MakeShareable(new FJsonObject);
-    PanelStatesJson->SetBoolField(TEXT("FlashPawnSection"), PanelStates.bFlashPawnSectionExpanded);
-    PanelStatesJson->SetBoolField(TEXT("PathImageCaptureSection"), PanelStates.bPathImageCaptureSectionExpanded);
+    PanelStatesJson->SetNumberField(TEXT("ActiveTabIndex"), PanelStates.ActiveTabIndex);
+    PanelStatesJson->SetBoolField(TEXT("GroundActorSection"), PanelStates.bGroundActorSectionExpanded);
+    PanelStatesJson->SetBoolField(TEXT("LookAtSection"), PanelStates.bLookAtSectionExpanded);
+    PanelStatesJson->SetBoolField(TEXT("PathGenSection"), PanelStates.bPathGenSectionExpanded);
+    PanelStatesJson->SetBoolField(TEXT("PosePreviewSection"), PanelStates.bPosePreviewSectionExpanded);
+    PanelStatesJson->SetBoolField(TEXT("LightingScheduleSection"), PanelStates.bLightingScheduleExpanded);
     PanelStatesJson->SetBoolField(TEXT("SceneAnalysisSection"), PanelStates.bSceneAnalysisSectionExpanded);
     PanelStatesJson->SetBoolField(TEXT("PointCloudSection"), PanelStates.bPointCloudSectionExpanded);
     RootObject->SetObjectField(TEXT("PanelStates"), PanelStatesJson);
@@ -187,6 +210,14 @@ void FVCCSimConfigManager::SaveToJsonFile()
         RootObject->SetObjectField(TEXT("BoundsSelect"), BoundsJson);
     }
 
+    return RootObject;
+}
+
+void FVCCSimConfigManager::SaveToJsonFile()
+{
+    const FString ConfigPath = GetConfigFilePath();
+    TSharedPtr<FJsonObject> RootObject = BuildContentJson();
+
     // Skip the disk write when nothing changed (the panel autosave timer calls
     // this periodically); compare BEFORE the SavedAt timestamp is added.
     FString ContentString;
@@ -253,8 +284,14 @@ bool FVCCSimConfigManager::LoadFromJsonFile()
     const TSharedPtr<FJsonObject>* PanelStatesJson = nullptr;
     if (RootObject->TryGetObjectField(TEXT("PanelStates"), PanelStatesJson))
     {
-        (*PanelStatesJson)->TryGetBoolField(TEXT("FlashPawnSection"), PanelStates.bFlashPawnSectionExpanded);
-        (*PanelStatesJson)->TryGetBoolField(TEXT("PathImageCaptureSection"), PanelStates.bPathImageCaptureSectionExpanded);
+        double TabIdx = 0.0;
+        if ((*PanelStatesJson)->TryGetNumberField(TEXT("ActiveTabIndex"), TabIdx))
+            PanelStates.ActiveTabIndex = FMath::Clamp((int32)TabIdx, 0, 2);
+        (*PanelStatesJson)->TryGetBoolField(TEXT("GroundActorSection"), PanelStates.bGroundActorSectionExpanded);
+        (*PanelStatesJson)->TryGetBoolField(TEXT("LookAtSection"), PanelStates.bLookAtSectionExpanded);
+        (*PanelStatesJson)->TryGetBoolField(TEXT("PathGenSection"), PanelStates.bPathGenSectionExpanded);
+        (*PanelStatesJson)->TryGetBoolField(TEXT("PosePreviewSection"), PanelStates.bPosePreviewSectionExpanded);
+        (*PanelStatesJson)->TryGetBoolField(TEXT("LightingScheduleSection"), PanelStates.bLightingScheduleExpanded);
         (*PanelStatesJson)->TryGetBoolField(TEXT("SceneAnalysisSection"), PanelStates.bSceneAnalysisSectionExpanded);
         (*PanelStatesJson)->TryGetBoolField(TEXT("PointCloudSection"), PanelStates.bPointCloudSectionExpanded);
     }
@@ -377,6 +414,17 @@ bool FVCCSimConfigManager::LoadFromJsonFile()
             (*BoundsJson)->TryGetNumberField(TEXT("MinBuildingHeight"), TargetActorsConfig.MinBuildingHeight);
             (*BoundsJson)->TryGetNumberField(TEXT("MinBuildingFootprint"), TargetActorsConfig.MinBuildingFootprint);
             (*BoundsJson)->TryGetNumberField(TEXT("ConnectGap"), TargetActorsConfig.ConnectGap);
+        }
+    }
+
+    // Snapshot loaded content so the 5s autosave timer does not spuriously rewrite an unchanged file.
+    {
+        TSharedPtr<FJsonObject> SnapshotObj = BuildContentJson();
+        FString SnapshotStr;
+        TSharedRef<TJsonWriter<>> SnapshotWriter = TJsonWriterFactory<>::Create(&SnapshotStr);
+        if (FJsonSerializer::Serialize(SnapshotObj.ToSharedRef(), SnapshotWriter))
+        {
+            LastSavedContent = MoveTemp(SnapshotStr);
         }
     }
 

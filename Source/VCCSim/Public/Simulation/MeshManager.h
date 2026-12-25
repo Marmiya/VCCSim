@@ -20,6 +20,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "ProceduralMeshComponent.h"
+#include <atomic>
 #include "MeshManager.generated.h"
 
 struct FVCCSimConfig;
@@ -38,17 +39,9 @@ struct FMeshBufferData
     TArray<FVector2D> UVs;
     FTransform Transform;
     bool bNeedsUpdate;
-    FThreadSafeBool* ProcessingTaskComplete;
+    TSharedPtr<std::atomic<bool>> ProcessingTaskComplete;
 
-    FMeshBufferData() : bNeedsUpdate(false), ProcessingTaskComplete(nullptr) {}
-    ~FMeshBufferData()
-    {
-        if (ProcessingTaskComplete)
-        {
-            delete ProcessingTaskComplete;
-            ProcessingTaskComplete = nullptr;
-        }
-    }
+    FMeshBufferData() : bNeedsUpdate(false) {}
 };
 
 // Structure to track each mesh instance
@@ -99,7 +92,7 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "VCCSim|MeshManager")
     float MeshUpdateInterval = 1.f / 30.f;
 
-    bool ProcessMeshData(const uint8* MeshData, uint32 DataSize, 
+    static bool ProcessMeshData(const uint8* MeshData, uint32 DataSize, 
     TArray<FVector>& OutVertices, TArray<FVector>& OutNormals, 
     TArray<int32>& OutTriangles);
 
@@ -107,7 +100,7 @@ protected:
     UPROPERTY()
     TMap<int32, UProceduralMeshComponent*> MeshComponents;
     TMap<int32, TSharedPtr<FMeshInstance>> MeshInstanceData;
-    TMap<int32, FCriticalSection*> MeshUpdateLocks;
+    TMap<int32, TSharedPtr<FCriticalSection>> MeshUpdateLocks;
     
     // Counter for generating unique mesh IDs
     int32 NextMeshID = 1;
@@ -126,7 +119,7 @@ protected:
     // Internal update method called by timer
     void UpdateMeshesInternal();
     
-    void CalculateVertexNormals(const TArray<FVector>& InVertices, 
+    static void CalculateVertexNormals(const TArray<FVector>& InVertices, 
         const TArray<int32>& InTriangles, TArray<FVector>& OutNormals);
 
 private:
@@ -138,30 +131,31 @@ class FMeshProcessingWorker : public FNonAbandonableTask
 {
 public:
     FMeshProcessingWorker(const uint8* InMeshData, uint32 InDataSize, 
-                        TArray<FVector>* OutVertices, TArray<FVector>* OutNormals, 
-                        TArray<int32>* OutTriangles, UFMeshManager* InManager,
-                        int32 InMeshID, FThreadSafeBool* InProcessingComplete)
-        : MeshData(InMeshData)
-        , DataSize(InDataSize)
-        , Vertices(OutVertices)
-        , Normals(OutNormals)
-        , Triangles(OutTriangles)
-        , Manager(InManager)
-        , MeshID(InMeshID)
-        , ProcessingComplete(InProcessingComplete)
+                        TSharedPtr<FMeshInstance> InInstance,
+                        int32 InWriteBufferIndex,
+                        TSharedPtr<std::atomic<bool>> InProcessingComplete)
+        : DataSize(InDataSize)
+        , Instance(MoveTemp(InInstance))
+        , WriteBufferIndex(InWriteBufferIndex)
+        , ProcessingComplete(MoveTemp(InProcessingComplete))
     {
         // Make a deep copy of the mesh data to avoid lifetime issues
         DataCopy.AddUninitialized(DataSize);
-        FMemory::Memcpy(DataCopy.GetData(), MeshData, DataSize);
-        MeshData = DataCopy.GetData();
+        FMemory::Memcpy(DataCopy.GetData(), InMeshData, DataSize);
     }
 
     void DoWork()
     {
-        // Process the mesh data on the task thread
-        Manager->ProcessMeshData(MeshData, DataSize, *Vertices,
-            *Normals, *Triangles);
-        *ProcessingComplete = true;
+        if (Instance.IsValid())
+        {
+            FMeshBufferData& Buf = Instance->MeshBuffers[WriteBufferIndex];
+            UFMeshManager::ProcessMeshData(
+                DataCopy.GetData(), DataSize, Buf.Vertices, Buf.Normals, Buf.Triangles);
+        }
+        if (ProcessingComplete.IsValid())
+        {
+            ProcessingComplete->store(true, std::memory_order_release);
+        }
     }
 
     FORCEINLINE TStatId GetStatId() const
@@ -171,13 +165,9 @@ public:
     }
 
 private:
-    const uint8* MeshData;
     uint32 DataSize;
     TArray<uint8> DataCopy;
-    TArray<FVector>* Vertices;
-    TArray<FVector>* Normals;
-    TArray<int32>* Triangles;
-    UFMeshManager* Manager;
-    int32 MeshID;
-    FThreadSafeBool* ProcessingComplete;
+    TSharedPtr<FMeshInstance> Instance;
+    int32 WriteBufferIndex = 0;
+    TSharedPtr<std::atomic<bool>> ProcessingComplete;
 };

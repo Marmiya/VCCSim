@@ -26,39 +26,18 @@ class UPrimitiveComponent;
 class UDynamicMeshComponent;
 class UWorld;
 
-struct FGTFoliageExportEntry
-{
-    TWeakObjectPtr<UStaticMesh> Mesh;
-    FTransform WorldTransform;
-    FString    Label;
-};
-
 class VCCSIMEDITOR_API FGTMaterialExporter
 {
 public:
     FGTMaterialExporter();
 
-    void ExportMaterials(
-        const TArray<FString>& ActorLabels,
-        const TArray<FGTFoliageExportEntry>& FoliageEntries,
-        UWorld* World,
-        const FString& BaseDir,
-        const FString& SceneName,
-        int32 TextureResolution,
-        const FString& Signature,
-        bool bBakeTextures,
-        FSimpleDelegate OnComplete
-    );
-
     /** True while a RunExport() call on this instance is still running. */
     bool IsExportInProgress() const { return bExportInProgress; }
 
-    /** Guarded entry point: no-ops (still firing OnComplete) if this instance is already exporting,
-     *  otherwise runs ExportMaterials and clears the in-progress flag when it completes. The single
-     *  copy of "guard + run", shared by every caller instead of each one tracking its own flag. */
-    void RunExport(
+    /** Guarded entry point: returns false (still firing OnComplete) if this instance is already
+     *  exporting or if export fails / is cancelled; returns true only when export succeeds cleanly. */
+    bool RunExport(
         const TArray<FString>& ActorLabels,
-        const TArray<FGTFoliageExportEntry>& FoliageEntries,
         UWorld* World,
         const FString& BaseDir,
         const FString& SceneName,
@@ -112,6 +91,17 @@ public:
 
 private:
     bool bExportInProgress = false;
+
+    bool ExportMaterials(
+        const TArray<FString>& ActorLabels,
+        UWorld* World,
+        const FString& BaseDir,
+        const FString& SceneName,
+        int32 TextureResolution,
+        const FString& Signature,
+        bool bBakeTextures,
+        FSimpleDelegate OnComplete
+    );
 
     static bool WriteManifest(
         AActor* Actor,

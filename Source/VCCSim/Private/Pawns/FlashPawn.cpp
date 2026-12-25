@@ -31,20 +31,38 @@ void AFlashPawn::SetTarget(FVector Location, FRotator Rotation)
 {
 	TargetLocation = Location;
 	TargetRotation = Rotation;
+	bUsePath = false;
+	bAcqReady = false;
 	bUseTarget = true;
 }
 
 void AFlashPawn::SetPath(
 	const TArray<FVector>& Positions, const TArray<FRotator>& Rotations)
 {
-	if (Positions.Num() != Rotations.Num())
+	if (Positions.IsEmpty() || Positions.Num() != Rotations.Num())
 	{
 		UE_LOG(LogFlashPawn, Warning, TEXT("AFlashPawn::SetPath: "
-			"Positions and Rotations must have the same length!"));
+			"Positions and Rotations must be non-empty and have the same length!"));
+		return;
+	}
+
+	if (!Path)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			Path = World->SpawnActor<AVCCSimPath>();
+		}
+	}
+	if (!Path)
+	{
+		UE_LOG(LogFlashPawn, Warning, TEXT("AFlashPawn::SetPath: Path actor is not available."));
 		return;
 	}
 
 	Path->SetNewTrajectory(Positions, Rotations);
+	bUseTarget = false;
+	bAcqReady = false;
+	bMoveReady = true;
 	bUsePath = true;
 	CurrentPathIndex = 0;
 }
@@ -52,15 +70,32 @@ void AFlashPawn::SetPath(
 void AFlashPawn::SetPathPanel(
 	const TArray<FVector>& Positions, const TArray<FRotator>& Rotations)
 {
+	if (Positions.Num() != Rotations.Num())
+	{
+		UE_LOG(LogFlashPawn, Warning, TEXT("AFlashPawn::SetPathPanel: Positions/Rotations length mismatch (%d vs %d)"),
+			Positions.Num(), Rotations.Num());
+		return;
+	}
 	PendingPositions = Positions;
 	PendingRotations = Rotations;
 	CurrentIndex = 0;
+	if (PendingPositions.IsEmpty())
+	{
+		bAcqReady = false;
+		return;
+	}
 	SetActorLocationAndRotation(
 		PendingPositions[CurrentIndex], PendingRotations[CurrentIndex]);
+	bAcqReady = true;
 }
 
 void AFlashPawn::MoveForward()
 {
+	if (PendingPositions.IsEmpty() || PendingPositions.Num() != PendingRotations.Num())
+	{
+		bAcqReady = false;
+		return;
+	}
 	CurrentIndex++;
 	if (CurrentIndex >= PendingPositions.Num())
 	{
@@ -74,6 +109,11 @@ void AFlashPawn::MoveForward()
 
 void AFlashPawn::MoveBackward()
 {
+	if (PendingPositions.IsEmpty() || PendingPositions.Num() != PendingRotations.Num())
+	{
+		bAcqReady = false;
+		return;
+	}
 	CurrentIndex--;
 	if (CurrentIndex < 0)
 	{
@@ -87,15 +127,12 @@ void AFlashPawn::MoveBackward()
 
 void AFlashPawn::MoveTo(const int32& Index)
 {
-	CurrentIndex = Index;
-	if (CurrentIndex < 0)
+	if (PendingPositions.IsEmpty() || PendingPositions.Num() != PendingRotations.Num())
 	{
-		CurrentIndex = 0;
+		bAcqReady = false;
+		return;
 	}
-	else if (CurrentIndex >= PendingPositions.Num())
-	{
-		CurrentIndex = PendingPositions.Num() - 1;
-	}
+	CurrentIndex = FMath::Clamp(Index, 0, PendingPositions.Num() - 1);
 	SetActorLocationAndRotation(
 		PendingPositions[CurrentIndex], PendingRotations[CurrentIndex]);
 
@@ -114,7 +151,10 @@ void AFlashPawn::BeginPlay()
 	Super::BeginPlay();
 	if (!Path)
 	{
-		Path = GetWorld()->SpawnActor<AVCCSimPath>();
+		if (UWorld* World = GetWorld())
+		{
+			Path = World->SpawnActor<AVCCSimPath>();
+		}
 	}
 }
 
@@ -135,7 +175,7 @@ void AFlashPawn::Tick(float DeltaSeconds)
 	}
 	if (bUsePath && bMoveReady)
 	{
-		if (CurrentPathIndex < Path->GetNumberOfSplinePoints())
+		if (Path && CurrentPathIndex < Path->GetNumberOfSplinePoints())
 		{
 			SetActorLocationAndRotation(
 				Path->GetLocationAtSplinePoint(CurrentPathIndex),

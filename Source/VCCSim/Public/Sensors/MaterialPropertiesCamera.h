@@ -49,7 +49,7 @@ class VCCSIM_API UMaterialPropertiesCameraComponent : public UCameraBaseComponen
     GENERATED_BODY()
 
 public:
-    UMaterialPropertiesCameraComponent() = default;
+    UMaterialPropertiesCameraComponent();
     virtual void Configure(const FSensorConfig& Config) override final;
 
     UFUNCTION(BlueprintCallable, Category = "MaterialPropertiesCamera")
@@ -61,87 +61,10 @@ public:
     virtual ESensorType GetSensorType() const override { return ESensorType::MaterialPropertiesCamera; }
     virtual bool SupportsSSAA() const override { return true; }
 
-    const TArray<FFloat16Color>& GetCombinedData() const { return MaterialPropertiesData; }
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MaterialPropertiesCamera|Config")
+    UMaterialInterface* MatPropsMaterial = nullptr;
 
 protected:
     virtual void InitializeRenderTargets() override;
     virtual void SetCaptureComponent() const override;
-
-    void ProcessMaterialPropertiesTexture(TFunction<void()> OnComplete);
-    void ProcessMaterialPropertiesTextureParam(TFunction<void(const TArray<FFloat16Color>&)> OnComplete);
-
-private:
-    TArray<FFloat16Color> MaterialPropertiesData;
-
-    template<typename CallbackType>
-    void ProcessMaterialPropertiesTextureTemplate(CallbackType&& Callback);
 };
-
-template<typename CallbackType>
-void UMaterialPropertiesCameraComponent::ProcessMaterialPropertiesTextureTemplate(CallbackType&& Callback)
-{
-    if (!RenderTarget)
-    {
-        UE_LOG(LogTemp, Error, TEXT("MaterialPropertiesRenderTarget is null!"));
-        return;
-    }
-
-    if (MaterialPropertiesData.Num() != Width * Height)
-    {
-        MaterialPropertiesData.SetNumUninitialized(Width * Height);
-    }
-
-    const int32 SSAA = GetSSAAFactor();
-    struct FReadSurfaceContext
-    {
-        TArray<FFloat16Color>* OutData;
-        FIntRect Rect;
-        int32 OutW;
-        int32 OutH;
-        int32 SSAA;
-    } Context { &MaterialPropertiesData, FIntRect(0, 0, Width * SSAA, Height * SSAA), Width, Height, SSAA };
-
-    auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
-
-    UTextureRenderTarget2D* RT = RenderTarget;
-
-    ENQUEUE_RENDER_COMMAND(ReadMaterialPropertiesSurfaceCommand)(
-        [RT, Context, SharedCallback](FRHICommandListImmediate& RHICmdList)
-        {
-            if (!RT) return;
-
-            FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
-            if (!RTRes) return;
-
-            if (Context.SSAA <= 1)
-            {
-                RHICmdList.ReadSurfaceFloatData(
-                    RTRes->GetRenderTargetTexture(),
-                    Context.Rect,
-                    *Context.OutData,
-                    FReadSurfaceDataFlags()
-                );
-            }
-            else
-            {
-                TArray<FFloat16Color> RawData;
-                RHICmdList.ReadSurfaceFloatData(
-                    RTRes->GetRenderTargetTexture(),
-                    Context.Rect,
-                    RawData,
-                    FReadSurfaceDataFlags()
-                );
-                if (RawData.Num() == Context.Rect.Width() * Context.Rect.Height())
-                {
-                    UCameraBaseComponent::CopyOrDownsampleFloat16Linear(
-                        RawData.GetData(), Context.Rect.Width(), Context.OutW, Context.OutH, Context.SSAA, *Context.OutData);
-                }
-            }
-
-            if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
-            { (*SharedCallback)(); }
-            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<FFloat16Color>&>)
-            { (*SharedCallback)(*Context.OutData); }
-        }
-    );
-}

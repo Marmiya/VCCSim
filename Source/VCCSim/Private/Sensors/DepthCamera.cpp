@@ -58,90 +58,114 @@ void UDepthCameraComponent::SetCaptureComponent() const
 void UDepthCameraComponent::InitializeRenderTargets()
 {
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(Width, Height,
-        PF_R32_FLOAT, true);
     RenderTarget->bAutoGenerateMips = false;
     RenderTarget->RenderTargetFormat = RTF_R32f;
-    RenderTarget->UpdateResource();
+    RenderTarget->InitCustomFormat(Width, Height, PF_R32_FLOAT, true);
 }
 
 void UDepthCameraComponent::CaptureDepthScene()
 {
-    if (!CheckComponentAndRenderTarget())
+    RunOnGameThread(this, [](UDepthCameraComponent* Self)
     {
-        UE_LOG(LogDepthCamera, Error, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
-    
-    if (IsInGameThread())
-    {
-        CaptureComponent->CaptureSceneDeferred();
-    }
-    else
-    {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        if (!Self->CheckComponentAndRenderTarget())
         {
-            CaptureComponent->CaptureSceneDeferred();
-        });
-    }
+            UE_LOG(LogDepthCamera, Error,
+                TEXT("Component or RenderTarget not valid! Try to initialize them."));
+            Self->InitializeRenderTargets();
+            Self->SetCaptureComponent();
+        }
+        if (Self->CaptureComponent)
+        {
+            Self->CaptureComponent->CaptureSceneDeferred();
+        }
+    });
 }
 
 void UDepthCameraComponent::CaptureDepthSceneAndProcess()
 {
-    CaptureDepthScene();
-    ProcessDepthTexture([]()
-    {
-    });
-}
-
-void UDepthCameraComponent::ProcessDepthTexture(TFunction<void()> OnComplete)
-{
-    ProcessDepthTextureTemplate(std::move(OnComplete));    
-}
-
-void UDepthCameraComponent::ProcessDepthTextureParam(
-    TFunction<void(const TArray<float>&)> OnComplete)
-{
-    ProcessDepthTextureTemplate(std::move(OnComplete));
+    AsyncGetPointCloudData([]() {});
 }
 
 void UDepthCameraComponent::AsyncGetDepthImageData(
     TFunction<void(const TArray<float>&)> Callback)
 {
-    AsyncTask(ENamedThreads::GameThread,
-        [this, Callback = MoveTemp(Callback)]() {
-            if (!CheckComponentAndRenderTarget())
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<float>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](UDepthCameraComponent* Self)
+        {
+            if (!Self->CheckComponentAndRenderTarget())
             {
-                UE_LOG(LogDepthCamera, Warning, 
+                UE_LOG(LogDepthCamera, Warning,
                     TEXT("Component or RenderTarget not valid! Try to initialize them."));
-                InitializeRenderTargets();
-                SetCaptureComponent();
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
             }
-        
-        CaptureComponent->CaptureScene();
-        ProcessDepthTextureParam(Callback);
-    });
+
+            if (!Self->CaptureComponent)
+            {
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<float>());
+                return;
+            }
+
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            Self->EnqueueReadback(
+                [W, H, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<float> Data;
+                    UCameraBaseComponent::CopyFloat32(Mapped, RowPitchInPixels, W, H, Data);
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
+                });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<float>());
+        });
 }
 
 void UDepthCameraComponent::AsyncGetPointCloudData(TFunction<void()> Callback)
 {
-    if (!CheckComponentAndRenderTarget())
-    {
-        UE_LOG(LogDepthCamera, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
+    auto SharedCallback = MakeShared<TFunction<void()>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](UDepthCameraComponent* Self)
+        {
+            if (!Self->CheckComponentAndRenderTarget())
+            {
+                UE_LOG(LogDepthCamera, Warning,
+                    TEXT("Component or RenderTarget not valid! Try to initialize them."));
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
+            }
 
-    CaptureDepthScene();
+            if (!Self->CaptureComponent)
+            {
+                if (SharedCallback->IsSet()) (*SharedCallback)();
+                return;
+            }
 
-    ProcessDepthTexture([this, Callback]()
-    {
-        PointCloudData = GeneratePointCloud();
-        Callback();
-    });
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            TWeakObjectPtr<UDepthCameraComponent> WeakSelf(Self);
+            Self->EnqueueReadback(
+                [WeakSelf, W, H, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<float> LocalDepth;
+                    UCameraBaseComponent::CopyFloat32(Mapped, RowPitchInPixels, W, H, LocalDepth);
+                    if (UDepthCameraComponent* Strong = WeakSelf.Get())
+                    {
+                        Strong->DepthData = MoveTemp(LocalDepth);
+                    }
+                    if (SharedCallback->IsSet()) (*SharedCallback)();
+                });
+        },
+        [SharedCallback]()
+        {
+            if (SharedCallback->IsSet()) (*SharedCallback)();
+        });
 }
 
 TArray<FDCPoint> UDepthCameraComponent::GeneratePointCloud()
@@ -154,8 +178,9 @@ TArray<FDCPoint> UDepthCameraComponent::GeneratePointCloud()
 
     Points.Reserve(Width * Height);
 
-    const float FocalLengthX = (Width * 0.5f) / FMath::Tan(FMath::DegreesToRadians(FOV * 0.5f));
-    const float FocalLengthY = (Height * 0.5f) / FMath::Tan(FMath::DegreesToRadians(FOV * 0.5f));
+    const float ClampedFOV = FMath::Clamp(FOV, 1.0f, 179.0f);
+    // UE FOVAngle is horizontal FOV with square pixels (fx == fy).
+    const float FocalLength = (Width * 0.5f) / FMath::Tan(FMath::DegreesToRadians(ClampedFOV * 0.5f));
     const float CenterX = Width * 0.5f;
     const float CenterY = Height * 0.5f;
 
@@ -169,8 +194,8 @@ TArray<FDCPoint> UDepthCameraComponent::GeneratePointCloud()
             if (Depth > MinRange && Depth < MaxRange)
             {
                 FDCPoint Point;
-                Point.Location.X = ((X - CenterX) / FocalLengthX) * Depth;
-                Point.Location.Y = ((Y - CenterY) / FocalLengthY) * Depth;
+                Point.Location.X = ((X - CenterX) / FocalLength) * Depth;
+                Point.Location.Y = ((Y - CenterY) / FocalLength) * Depth;
                 Point.Location.Z = Depth;
                 Points.Add(Point);
             }

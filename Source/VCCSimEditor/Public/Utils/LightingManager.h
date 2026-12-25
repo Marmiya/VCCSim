@@ -20,6 +20,9 @@
 #include "CoreMinimal.h"
 #include "Utils/VCCSimSunPositionHelper.h"
 
+class ADirectionalLight;
+class UWorld;
+
 /**
  * Manages scene lighting, including applying specific sun positions and simulating a day/night cycle.
  */
@@ -28,6 +31,14 @@ class VCCSIMEDITOR_API FLightingManager
 public:
     FLightingManager();
     ~FLightingManager();
+
+    /**
+     * Finds the primary scene directional sun light using a unified priority order:
+     * 1) Highest-intensity visible world-affecting directional light marked bAtmosphereSunLight,
+     * 2) Highest-intensity visible world-affecting directional light,
+     * 3) First directional light in World.
+     */
+    static ADirectionalLight* FindPrimarySunLight(UWorld* World);
 
     /**
      * Applies a specific lighting condition to the scene's main directional light.

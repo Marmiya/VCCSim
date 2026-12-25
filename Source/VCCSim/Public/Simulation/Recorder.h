@@ -18,6 +18,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/Event.h"
 #include "SensorRegistry.h"
 #include "ActorRegistry.h"
 #include "Async/Async.h"
@@ -101,13 +102,27 @@ private:
 
     TArray<FCameraViewGroup> CameraViewGroups;
 
+    UPROPERTY()
+    TMap<FIntPoint, TObjectPtr<UTextureRenderTarget2D>> TempRenderTargets;
+
+    TSharedPtr<FCriticalSection> PoseFileLock;
+
     struct FPendingReadback
     {
         TSharedPtr<FRHIGPUTextureReadback> Readback;
-        double CaptureTimestamp;
+        double CaptureTimestamp = 0.0;
         TWeakObjectPtr<UCameraBaseComponent> Camera;
+        ESensorType SensorType = ESensorType::RGBCamera;
+        int32 SensorIndex = 0;
+        FIntPoint Resolution = FIntPoint::ZeroValue;
+        float MinRange = 0.0f;
+        float MaxRange = 10000.0f;
+        TWeakObjectPtr<AActor> OwnerActor;
+        FString OwnerActorName;
+        int32 Attempts = 0;
     };
     TQueue<FPendingReadback, EQueueMode::Mpsc> PendingReadbacks;
+    FEvent* ReadbackWakeEvent = nullptr;
 
     struct FRPCRequestCallback
     {

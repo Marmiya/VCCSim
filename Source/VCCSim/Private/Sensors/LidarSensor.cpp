@@ -81,62 +81,58 @@ void ULidarComponent::InitSensor()
     LocalStartPoints.Empty();
 	LocalEndPoints.Empty();
 
-	const int32 PointsPerLine = NumPoints / NumRays;
+	if (NumRays <= 0 || NumPoints <= 0)
+	{
+		ActualNumPoints = 0;
+		NumChunks = 0;
+		PointPool.Empty();
+		ChunkStartIndices.Empty();
+		ChunkEndIndices.Empty();
+		return;
+	}
+
+	const int32 PointsPerLine = FMath::Max(1, NumPoints / NumRays);
 	const double LayerAngleStep = 360.0 / PointsPerLine;
 
 	for (int32 i = 0; i < NumRays; i++)
 	{
-	    // Map i to [0, PI] for base distribution
-	    const double Theta = static_cast<double>(i) / (NumRays - 1) * PI;
+	    // Map i to [0, PI] for base distribution (handle NumRays == 1 safely)
+	    const double Theta = (NumRays > 1)
+	        ? (static_cast<double>(i) / (NumRays - 1) * PI)
+	        : (PI * 0.5);
 	    
-	    double SinValue = FMath::Sin(Theta - PI/2);
+	    double SinValue = FMath::Sin(Theta - PI / 2.0);
 	    double t = (1.0 + SinValue) / 2.0;
 	    
-	    // Apply power function and horizon bias
-	    t = FMath::Pow(t, 1.0); // Higher values make distribution more extreme
-	    t = FMath::Lerp(t, 1.0 - t, 0.1); // Higher values concentrate more rays near horizon
+	    t = FMath::Lerp(t, 1.0 - t, 0.1); // Concentrate rays slightly near horizon
 	    
-	    // Map t to vertical angle range with non-linear distribution
-	    double CurrentLineAngle = FMath::Lerp(ScannerAngleUp, -ScannerAngleDown, t);
-	    
-	    // Ground coverage compensation
-	    // Adjust range based on angle to maintain more even ground coverage
+	    // Map t to vertical elevation angle range (degrees)
+	    const double CurrentLineAngle = FMath::Lerp(ScannerAngleUp, -ScannerAngleDown, t);
 	    const double CurrentLineRad = FMath::DegreesToRadians(CurrentLineAngle);
 	    const double CosAngle = FMath::Cos(CurrentLineRad);
-	    
-	    // Adjust ranges to compensate for ground projection
-	    const double AdjustedInnerRange = ScannerRangeInner / FMath::Max(CosAngle, 0.1);
-	    const double AdjustedOuterRange = ScannerRangeOuter / FMath::Max(CosAngle, 0.1);
-	    
-	    // Calculate vertical offsets
-	    const double InnerZOffset = AdjustedInnerRange * FMath::Tan(CurrentLineRad);
-	    const double OuterZOffset = AdjustedOuterRange * FMath::Tan(CurrentLineRad);
+	    const double SinAngle = FMath::Sin(CurrentLineRad);
+
+	    // Exact 3D spherical coordinates so ray lengths match [ScannerRangeInner, ScannerRangeOuter]
+	    const double InnerHoriz = ScannerRangeInner * CosAngle;
+	    const double OuterHoriz = ScannerRangeOuter * CosAngle;
+	    const double InnerZOffset = ScannerRangeInner * SinAngle;
+	    const double OuterZOffset = ScannerRangeOuter * SinAngle;
 
 	    // Generate points for this vertical angle
 	    double CurrentLayerAngle = 0.0;
 	    for (int32 j = 0; j < PointsPerLine; j++)
 	    {
-	        double LayerRad = FMath::DegreesToRadians(CurrentLayerAngle);
-	        
-	        FVector2D Direction(
-	            FMath::Cos(LayerRad),
-	            FMath::Sin(LayerRad)
-	        );
+	        const double LayerRad = FMath::DegreesToRadians(CurrentLayerAngle);
+	        const FVector2D Direction(FMath::Cos(LayerRad), FMath::Sin(LayerRad));
 
-	        FVector CurrentStart(
-	            Direction.X * AdjustedInnerRange,
-	            Direction.Y * AdjustedInnerRange,
-	            InnerZOffset
-	        );
-	        
-	        FVector CurrentEnd(
-	            Direction.X * AdjustedOuterRange,
-	            Direction.Y * AdjustedOuterRange,
-	            OuterZOffset
-	        );
-
-	        LocalStartPoints.Add(CurrentStart);
-	        LocalEndPoints.Add(CurrentEnd);
+	        LocalStartPoints.Add(FVector(
+	            Direction.X * InnerHoriz,
+	            Direction.Y * InnerHoriz,
+	            InnerZOffset));
+	        LocalEndPoints.Add(FVector(
+	            Direction.X * OuterHoriz,
+	            Direction.Y * OuterHoriz,
+	            OuterZOffset));
 
 	        CurrentLayerAngle += LayerAngleStep;
 	    }
@@ -215,7 +211,7 @@ TArray<FVector3f> ULidarComponent::PerformLineTraces(FVCCSimOdom* Odom)
 	});
 
 	TArray<FVector3f> ValidPoints;
-	ValidPoints.Reserve(ActualNumPoints);
+	ValidPoints.Reserve(FMath::Max(0, ActualNumPoints));
 	for (const TArray<FVector3f>& ChunkPoints : ChunkResults)
 	{
 		ValidPoints.Append(ChunkPoints);
@@ -255,9 +251,13 @@ TArray<FVector3f> ULidarComponent::GetPointCloudData()
 		{
 			Points.Add(FVector(Point));
 		}
-		AsyncTask(ENamedThreads::GameThread, [this, Points = MoveTemp(Points)]()
+		TWeakObjectPtr<ULidarComponent> WeakThis(this);
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, Points = MoveTemp(Points)]()
 		{
-			OnPointCloudUpdated.Broadcast(Points);
+			if (ULidarComponent* Self = WeakThis.Get())
+			{
+				Self->OnPointCloudUpdated.Broadcast(Points);
+			}
 		});
 	}
 
@@ -278,9 +278,13 @@ TPair<TArray<FVector3f>, FVCCSimOdom> ULidarComponent::GetPointCloudDataAndOdom(
 			Points.Add(FVector(Point));
 		}
 
-		AsyncTask(ENamedThreads::GameThread, [this, Points = MoveTemp(Points)]()
+		TWeakObjectPtr<ULidarComponent> WeakThis(this);
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, Points = MoveTemp(Points)]()
 		{
-			OnPointCloudUpdated.Broadcast(Points);
+			if (ULidarComponent* Self = WeakThis.Get())
+			{
+				Self->OnPointCloudUpdated.Broadcast(Points);
+			}
 		});
 	}
 
@@ -317,7 +321,7 @@ void ULidarComponent::ProcessChunk(int32 ChunkIndex, const FTransform& WorldTran
 TArray<FTransform> ULidarComponent::GetHitTransforms() const
 {
 	TArray<FTransform> HitTransforms;
-	HitTransforms.Reserve(ActualNumPoints);
+	HitTransforms.Reserve(FMath::Max(0, ActualNumPoints));
 	Algo::TransformIf(
 		PointPool,
 		HitTransforms,

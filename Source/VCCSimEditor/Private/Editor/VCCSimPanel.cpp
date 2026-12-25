@@ -22,6 +22,7 @@
 #include "Editor/Panels/VCCSimPanelPathImageCapture.h"
 #include "Editor/Panels/VCCSimPanelSceneAnalysis.h"
 #include "Editor/UnrealEd/Public/Selection.h"
+#include "Editor.h"
 #include "Pawns/FlashPawn.h"
 #include "Utils/VCCSimConfigManager.h"
 #include "Misc/Paths.h"
@@ -36,11 +37,19 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 
-DEFINE_LOG_CATEGORY_STATIC(LogVCCSimEditor, Log, All);
-
 SVCCSimPanel::~SVCCSimPanel()
 {
     SavePanelState();
+
+    // Detach all Slate child widgets BEFORE destroying sub-panel managers whose members
+    // are referenced by widget lambdas (e.g. bool& bExpanded, [this] bindings).
+    ChildSlot.DetachWidget();
+
+    if (MapOpenedHandle.IsValid())
+    {
+        FEditorDelegates::OnMapOpened.Remove(MapOpenedHandle);
+        MapOpenedHandle.Reset();
+    }
 
     if (GEditor && GEditor->GetSelectedActors())
     {
@@ -76,6 +85,8 @@ void SVCCSimPanel::Construct(const FArguments& InArgs)
         GEditor->GetSelectedActors()->SelectionChangedEvent.AddSP(
             SharedThis(this), &SVCCSimPanel::OnSelectionChanged);
     }
+    MapOpenedHandle = FEditorDelegates::OnMapOpened.AddSP(
+        SharedThis(this), &SVCCSimPanel::OnMapOpened);
 
     LoadLogoImages();
 
@@ -92,13 +103,10 @@ void SVCCSimPanel::Construct(const FArguments& InArgs)
     SceneAnalysisManager = MakeShared<FVCCSimPanelSceneAnalysis>();
     SceneAnalysisManager->Initialize(SelectionManager);
 
+    // Load persisted configuration into manager state BEFORE creating UI widgets so initial
+    // widget values, expanded flags, and active tab match saved config in a single pass.
     LoadPanelState();
     CreateMainLayout();
-
-    if (SelectionManager.IsValid())
-        SelectionManager->LoadFromConfigManager();
-    if (PathImageCaptureManager.IsValid())
-        PathImageCaptureManager->LoadFromConfigManager();
 
     if (SelectionManager.IsValid())
     {
@@ -108,6 +116,26 @@ void SVCCSimPanel::Construct(const FArguments& InArgs)
 
     RegisterActiveTimer(5.f, FWidgetActiveTimerDelegate::CreateSP(
         this, &SVCCSimPanel::AutoSavePanelState));
+}
+
+void SVCCSimPanel::OnMapOpened(const FString& /*Filename*/, bool /*bAsTemplate*/)
+{
+    if (PathImageCaptureManager.IsValid())
+    {
+        PathImageCaptureManager->OnMapChanged();
+    }
+    if (SelectionManager.IsValid())
+    {
+        SelectionManager->OnMapChanged();
+    }
+    if (SceneAnalysisManager.IsValid())
+    {
+        SceneAnalysisManager->OnMapChanged();
+    }
+    if (PointCloudManager.IsValid())
+    {
+        PointCloudManager->OnMapChanged();
+    }
 }
 
 EActiveTimerReturnType SVCCSimPanel::AutoSavePanelState(double, float)
@@ -506,23 +534,26 @@ void SVCCSimPanel::SavePanelState()
 
 void SVCCSimPanel::LoadPanelState()
 {
-    if (FVCCSimConfigManager::Get().LoadPanelConfiguration())
-    {
-        UpdateSubPanelsFromState();
-    }
+    FVCCSimConfigManager::Get().LoadPanelConfiguration();
+    UpdateSubPanelsFromState();
 }
 
 void SVCCSimPanel::UpdateSubPanelsFromState()
 {
     const auto& States = FVCCSimConfigManager::Get().GetPanelStates();
+    ActiveTabIndex = FMath::Clamp(States.ActiveTabIndex, 0, 2);
 
     if (SelectionManager.IsValid())
     {
-        SelectionManager->SetFlashPawnSectionExpanded(States.bFlashPawnSectionExpanded);
+        SelectionManager->SetGroundActorSectionExpanded(States.bGroundActorSectionExpanded);
+        SelectionManager->SetLookAtSectionExpanded(States.bLookAtSectionExpanded);
+        SelectionManager->LoadFromConfigManager();
     }
     if (PathImageCaptureManager.IsValid())
     {
-        PathImageCaptureManager->SetPathImageCaptureSectionExpanded(States.bPathImageCaptureSectionExpanded);
+        PathImageCaptureManager->SetPathGenSectionExpanded(States.bPathGenSectionExpanded);
+        PathImageCaptureManager->SetPosePreviewSectionExpanded(States.bPosePreviewSectionExpanded);
+        PathImageCaptureManager->SetLightingScheduleExpanded(States.bLightingScheduleExpanded);
         PathImageCaptureManager->LoadFromConfigManager();
     }
     if (SceneAnalysisManager.IsValid())
@@ -533,23 +564,23 @@ void SVCCSimPanel::UpdateSubPanelsFromState()
     {
         PointCloudManager->SetPointCloudSectionExpanded(States.bPointCloudSectionExpanded);
     }
-    if (SelectionManager.IsValid())
-    {
-        SelectionManager->LoadFromConfigManager();
-    }
 }
 
 void SVCCSimPanel::GatherSubPanelStates()
 {
     FVCCSimConfigManager::FPanelStates States;
+    States.ActiveTabIndex = ActiveTabIndex;
 
     if (SelectionManager.IsValid())
     {
-        States.bFlashPawnSectionExpanded = SelectionManager->IsFlashPawnSectionExpanded();
+        States.bGroundActorSectionExpanded = SelectionManager->IsGroundActorSectionExpanded();
+        States.bLookAtSectionExpanded = SelectionManager->IsLookAtSectionExpanded();
     }
     if (PathImageCaptureManager.IsValid())
     {
-        States.bPathImageCaptureSectionExpanded = PathImageCaptureManager->IsPathImageCaptureSectionExpanded();
+        States.bPathGenSectionExpanded = PathImageCaptureManager->IsPathGenSectionExpanded();
+        States.bPosePreviewSectionExpanded = PathImageCaptureManager->IsPosePreviewSectionExpanded();
+        States.bLightingScheduleExpanded = PathImageCaptureManager->IsLightingScheduleExpanded();
         PathImageCaptureManager->SaveToConfigManager();
     }
     if (SceneAnalysisManager.IsValid())

@@ -63,6 +63,7 @@ bool FGLTFUtils::LoadMeshData(const FString& GltfPath, FGLTFMeshData& OutData)
             if (M->AsObject().IsValid())
             {
                 const TSharedPtr<FJsonObject>& MatObj = M->AsObject();
+                MatObj->TryGetStringField(TEXT("name"), MatTex.Name);
                 const TSharedPtr<FJsonObject>* PBR = nullptr;
                 if (MatObj->TryGetObjectField(TEXT("pbrMetallicRoughness"), PBR))
                 {
@@ -100,17 +101,23 @@ bool FGLTFUtils::LoadMeshData(const FString& GltfPath, FGLTFMeshData& OutData)
         }
 
     const TArray<TSharedPtr<FJsonValue>>* MeshesArr = nullptr;
-    if (Root->TryGetArrayField(TEXT("meshes"), MeshesArr) && MeshesArr->Num() > 0)
+    if (Root->TryGetArrayField(TEXT("meshes"), MeshesArr))
     {
-        const TArray<TSharedPtr<FJsonValue>>* PrimsArr = nullptr;
-        if ((*MeshesArr)[0]->AsObject().IsValid() &&
-            (*MeshesArr)[0]->AsObject()->TryGetArrayField(TEXT("primitives"), PrimsArr))
+        for (const TSharedPtr<FJsonValue>& MeshVal : *MeshesArr)
         {
-            for (const TSharedPtr<FJsonValue>& Prim : *PrimsArr)
+            const TArray<TSharedPtr<FJsonValue>>* PrimsArr = nullptr;
+            if (MeshVal.IsValid() && MeshVal->AsObject().IsValid() &&
+                MeshVal->AsObject()->TryGetArrayField(TEXT("primitives"), PrimsArr))
             {
-                int32 MatIdx = -1;
-                if (Prim->AsObject().IsValid()) Prim->AsObject()->TryGetNumberField(TEXT("material"), MatIdx);
-                OutData.PrimToMaterial.Add(MatIdx);
+                for (const TSharedPtr<FJsonValue>& Prim : *PrimsArr)
+                {
+                    int32 MatIdx = -1;
+                    if (Prim.IsValid() && Prim->AsObject().IsValid())
+                    {
+                        Prim->AsObject()->TryGetNumberField(TEXT("material"), MatIdx);
+                    }
+                    OutData.PrimToMaterial.Add(MatIdx);
+                }
             }
         }
     }

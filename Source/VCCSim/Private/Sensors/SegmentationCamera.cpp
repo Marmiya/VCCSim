@@ -19,11 +19,18 @@ DEFINE_LOG_CATEGORY_STATIC(LogSegmentCamera, Log, All);
 
 #include "Sensors/SegmentationCamera.h"
 #include "RenderingThread.h"
-#include "Async/AsyncWork.h"
-#include "Windows/WindowsHWrapper.h"
+#include "UObject/ConstructorHelpers.h"
+#include "Engine/World.h"
+#include "TimerManager.h"
 
 USegCameraComponent::USegCameraComponent()
 {
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> DefaultSegMat(
+        TEXT("/VCCSim/Materials/M_Segmentation.M_Segmentation"));
+    if (DefaultSegMat.Succeeded())
+    {
+        SegmentationMaterial = DefaultSegMat.Object;
+    }
 }
 
 void USegCameraComponent::Configure(const FSensorConfig& Config)
@@ -44,12 +51,19 @@ void USegCameraComponent::Configure(const FSensorConfig& Config)
 
     if (CheckComponentAndRenderTarget())
     {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        RunOnGameThread(this, [](USegCameraComponent* Self)
         {
-            GetWorld()->GetTimerManager().SetTimerForNextTick([this]()
+            if (UWorld* World = Self->GetWorld())
             {
-                CaptureSegmentationScene();
-            });
+                TWeakObjectPtr<USegCameraComponent> WeakSelf(Self);
+                World->GetTimerManager().SetTimerForNextTick([WeakSelf]()
+                {
+                    if (USegCameraComponent* Strong = WeakSelf.Get())
+                    {
+                        Strong->CaptureSegmentationScene();
+                    }
+                });
+            }
         });
     }
 }
@@ -57,10 +71,9 @@ void USegCameraComponent::Configure(const FSensorConfig& Config)
 void USegCameraComponent::InitializeRenderTargets()
 {
     RenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    RenderTarget->InitCustomFormat(Width, Height, PF_B8G8R8A8, true);
     RenderTarget->RenderTargetFormat = RTF_RGBA8;
     RenderTarget->bAutoGenerateMips = false;
-    RenderTarget->UpdateResource();
+    RenderTarget->InitCustomFormat(Width, Height, PF_B8G8R8A8, true);
 }
 
 void USegCameraComponent::SetCaptureComponent() const
@@ -92,56 +105,58 @@ void USegCameraComponent::SetCaptureComponent() const
 
 void USegCameraComponent::CaptureSegmentationScene()
 {
-    if (!CheckComponentAndRenderTarget())
+    RunOnGameThread(this, [](USegCameraComponent* Self)
     {
-        UE_LOG(LogSegmentCamera, Warning, 
-            TEXT("Component or RenderTarget not valid! Try to initialize them."));
-        InitializeRenderTargets();
-        SetCaptureComponent();
-    }
-
-    if (IsInGameThread())
-    {
-        CaptureComponent->CaptureSceneDeferred();
-    }
-    else
-    {
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        if (!Self->CheckComponentAndRenderTarget())
         {
-            CaptureComponent->CaptureSceneDeferred();
-        });
-    }
+            UE_LOG(LogSegmentCamera, Warning,
+                TEXT("Component or RenderTarget not valid! Try to initialize them."));
+            Self->InitializeRenderTargets();
+            Self->SetCaptureComponent();
+        }
+        if (Self->CaptureComponent)
+        {
+            Self->CaptureComponent->CaptureSceneDeferred();
+        }
+    });
 }
 
 void USegCameraComponent::AsyncGetSegmentationImageData(
     TFunction<void(const TArray<FColor>&)> Callback)
 {
-    AsyncTask(ENamedThreads::GameThread, [this, Callback = MoveTemp(Callback)]()
-    {
-        if (!CheckComponentAndRenderTarget())
+    auto SharedCallback = MakeShared<TFunction<void(const TArray<FColor>&)>>(MoveTemp(Callback));
+    RunOnGameThread(this,
+        [SharedCallback](USegCameraComponent* Self)
         {
-            UE_LOG(LogSegmentCamera, Warning, 
-                TEXT("Component or RenderTarget not valid! Try to initialize them."));
-            InitializeRenderTargets();
-            SetCaptureComponent();
-        }
+            if (!Self->CheckComponentAndRenderTarget())
+            {
+                UE_LOG(LogSegmentCamera, Warning,
+                    TEXT("Component or RenderTarget not valid! Try to initialize them."));
+                Self->InitializeRenderTargets();
+                Self->SetCaptureComponent();
+            }
 
-        CaptureComponent->CaptureScene();
+            if (!Self->CaptureComponent)
+            {
+                if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FColor>());
+                return;
+            }
 
-        ProcessSegmentationTextureParam([Callback](const TArray<FColor>& ColorData)
+            Self->CaptureComponent->CaptureScene();
+
+            const int32 W = Self->Width;
+            const int32 H = Self->Height;
+            Self->EnqueueReadback(
+                [W, H, SharedCallback](const void* Mapped, int32 RowPitchInPixels)
+                {
+                    TArray<FColor> Data;
+                    UCameraBaseComponent::CopyOrDownsampleColorSRGB(Mapped, RowPitchInPixels, W, H, 1, Data);
+                    for (FColor& Px : Data) { Px.A = 255; }
+                    if (SharedCallback->IsSet()) (*SharedCallback)(Data);
+                });
+        },
+        [SharedCallback]()
         {
-            Callback(ColorData);
+            if (SharedCallback->IsSet()) (*SharedCallback)(TArray<FColor>());
         });
-    });
-}
-
-void USegCameraComponent::ProcessSegmentationTexture(TFunction<void()> OnComplete)
-{
-    ProcessSegTextureTemplate(std::move(OnComplete));
-}
-
-void USegCameraComponent::ProcessSegmentationTextureParam(
-    TFunction<void(const TArray<FColor>&)> OnComplete)
-{
-    ProcessSegTextureTemplate(std::move(OnComplete));
 }

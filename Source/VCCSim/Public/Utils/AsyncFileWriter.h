@@ -18,6 +18,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/Event.h"
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
 #include "Containers/Queue.h"
@@ -45,10 +46,16 @@ public:
     FImageCompressionTask(
         const FSensorDataPacket& InDataPacket,
         const FString& InBasePath,
+        const FString& InOwnerActorName,
         TQueue<TSharedPtr<FCompressedImageData>, EQueueMode::Mpsc>& InCompressedDataQueue,
+        FEvent* InWakeEvent,
         bool InBetterVisuals)
-        : DataPacket(InDataPacket), BasePath(InBasePath),
-            CompressedDataQueue(InCompressedDataQueue), bBetterVisuals(InBetterVisuals){}
+        : DataPacket(InDataPacket)
+        , BasePath(InBasePath)
+        , OwnerActorName(InOwnerActorName)
+        , CompressedDataQueue(InCompressedDataQueue)
+        , WakeEvent(InWakeEvent)
+        , bBetterVisuals(InBetterVisuals){}
 
     void DoWork();
 
@@ -60,8 +67,12 @@ public:
 private:
     FSensorDataPacket DataPacket;
     FString BasePath;
+    FString OwnerActorName;
     TQueue<TSharedPtr<FCompressedImageData>, EQueueMode::Mpsc>& CompressedDataQueue;
+    FEvent* WakeEvent = nullptr;
     bool bBetterVisuals;
+
+    void EnqueueResult(TSharedPtr<FCompressedImageData> Result);
 
     void CompressRGBData();
     void CompressDepthData();
@@ -93,6 +104,7 @@ private:
     bool bBetterVisuals;
     std::atomic<int32> PendingCompressionTasks{0};
     TQueue<TSharedPtr<FCompressedImageData>, EQueueMode::Mpsc> CompressedDataQueue;
+    FEvent* IOWakeEvent = nullptr;
     TUniquePtr<FRunnableThread> IOThread;
     std::atomic<bool> bShouldStop{false};
 

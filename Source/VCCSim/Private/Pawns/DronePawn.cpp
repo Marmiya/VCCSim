@@ -59,11 +59,12 @@ bool ADronePawn::IfCloseToTarget(FVector Location, FRotator Rotation) const
     const FRotator CurrentRotation = GetActorRotation();
     const FVector PositionError = Location - CurrentLocation;
     
-    // Calculate rotation error
-    const FRotator RotationError = Rotation - CurrentRotation;
+    // Geodesic angular error in degrees (Rotator.Vector().Size() is always 1.0)
+    const float AngularErrorDeg = FMath::RadiansToDegrees(
+        CurrentRotation.Quaternion().AngularDistance(Rotation.Quaternion()));
     
     return PositionError.Size() < PositionThreshold &&
-           RotationError.Vector().Size() < RotationThreshold;
+           AngularErrorDeg < RotationThreshold;
 }
 
 bool ADronePawn::SetPath(
@@ -71,14 +72,22 @@ bool ADronePawn::SetPath(
 {
     if (!Path)
     {
-        AsyncTask(ENamedThreads::GameThread, [this ,Positions, Rotations]()
+        TWeakObjectPtr<ADronePawn> WeakThis(this);
+        AsyncTask(ENamedThreads::GameThread, [WeakThis, Positions, Rotations]()
            {
-                Path = GetWorld()->SpawnActor<AVCCSimPath>();
-                Path->SetNewTrajectory(Positions, Rotations);
-                DistanceTraveled = 0.f;
-                CourseDistance = 0.f;
-                LastCourseDistance = 0.f;
-                bUsePath = true;
+                ADronePawn* Self = WeakThis.Get();
+                if (Self && Self->GetWorld())
+                {
+                    Self->Path = Self->GetWorld()->SpawnActor<AVCCSimPath>();
+                    if (Self->Path)
+                    {
+                        Self->Path->SetNewTrajectory(Positions, Rotations);
+                        Self->DistanceTraveled = 0.f;
+                        Self->CourseDistance = 0.f;
+                        Self->LastCourseDistance = 0.f;
+                        Self->bUsePath = true;
+                    }
+                }
            });
 
         return true;
@@ -95,16 +104,18 @@ bool ADronePawn::SetPath(
 
 void ADronePawn::CalculateDistance()
 {
-    if (Path)
+    if (Path && Path->Spline)
     {
-        Laps = FMath::Floor(DistanceTraveled / Path->Spline->GetSplineLength());
-        LastCourseDistance = CourseDistance;
-        CourseDistance = DistanceTraveled - Laps * Path->Spline->GetSplineLength();
+        const float SplineLen = Path->Spline->GetSplineLength();
+        if (SplineLen > KINDA_SMALL_NUMBER)
+        {
+            Laps = FMath::Floor(DistanceTraveled / SplineLen);
+            LastCourseDistance = CourseDistance;
+            CourseDistance = DistanceTraveled - Laps * SplineLen;
+            return;
+        }
     }
-    else
-    {
-        CourseDistance = DistanceTraveled;
-    }
+    CourseDistance = DistanceTraveled;
 }
 
 void ADronePawn::InitPose()

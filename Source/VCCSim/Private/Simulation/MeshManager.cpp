@@ -95,18 +95,27 @@ int32 UFMeshManager::AddGlobalMesh()
         return AddGlobalMeshInternal();
     }
     
-    TPromise<int32> Promise;
-    TFuture<int32> Future = Promise.GetFuture();
+    TSharedRef<TPromise<int32>> Promise = MakeShared<TPromise<int32>>();
+    TFuture<int32> Future = Promise->GetFuture();
+    TWeakObjectPtr<UFMeshManager> WeakThis(this);
 
     AsyncTask(ENamedThreads::GameThread,
-        [this, Promise = MoveTemp(Promise)]() mutable
+        [WeakThis, Promise]()
     {
-        int32 MeshID = AddGlobalMeshInternal();
-        Promise.SetValue(MeshID);
+        int32 MeshID = -1;
+        if (UFMeshManager* Self = WeakThis.Get())
+        {
+            MeshID = Self->AddGlobalMeshInternal();
+        }
+        Promise->SetValue(MeshID);
     });
 
-    int32 MeshID = Future.Get();
-    return MeshID;
+    if (!Future.WaitFor(FTimespan::FromSeconds(5.0)))
+    {
+        UE_LOG(LogMeshManager, Warning, TEXT("MeshManager: AddGlobalMesh timed out waiting for GameThread"));
+        return -1;
+    }
+    return Future.Get();
 }
 
 bool UFMeshManager::RemoveGlobalMesh(int32 MeshID)
@@ -128,19 +137,27 @@ bool UFMeshManager::RemoveGlobalMesh(int32 MeshID)
         return RemoveGlobalMeshInternal(MeshID);
     }
     
-    TPromise<bool> Promise;
-    TFuture<bool> Future = Promise.GetFuture();
+    TSharedRef<TPromise<bool>> Promise = MakeShared<TPromise<bool>>();
+    TFuture<bool> Future = Promise->GetFuture();
+    TWeakObjectPtr<UFMeshManager> WeakThis(this);
 
     AsyncTask(ENamedThreads::GameThread,
-        [this, MeshID, Promise = MoveTemp(Promise)]() mutable
+        [WeakThis, MeshID, Promise]()
     {
-        bool Success = RemoveGlobalMeshInternal(MeshID);
-        Promise.SetValue(Success);
+        bool Success = false;
+        if (UFMeshManager* Self = WeakThis.Get())
+        {
+            Success = Self->RemoveGlobalMeshInternal(MeshID);
+        }
+        Promise->SetValue(Success);
     });
 
-    // Wait for the mesh removal to complete
-    bool Success = Future.Get();
-    return Success;
+    if (!Future.WaitFor(FTimespan::FromSeconds(5.0)))
+    {
+        UE_LOG(LogMeshManager, Warning, TEXT("MeshManager: RemoveGlobalMesh(%d) timed out waiting for GameThread"), MeshID);
+        return false;
+    }
+    return Future.Get();
 }
 
 bool UFMeshManager::UpdateMesh(
@@ -153,9 +170,9 @@ bool UFMeshManager::UpdateMesh(
         return false;
     }
 
-    // Get the mesh instance data
-    TSharedPtr<FMeshInstance> InstanceData = nullptr;
-    FCriticalSection* UpdateLock = nullptr;
+    // Get the mesh instance data and keep the per-mesh lock alive via TSharedPtr
+    TSharedPtr<FMeshInstance> InstanceData;
+    TSharedPtr<FCriticalSection> UpdateLock;
     
     {
         FScopeLock Lock(&MeshMapLock);
@@ -178,13 +195,11 @@ bool UFMeshManager::UpdateMesh(
     }
 
     // Only lock when accessing the write buffer
-    const int32 WriteBufferIndex = 1 - InstanceData->CurrentBufferIndex;
-    
     {
-        FScopeLock BufferLock(UpdateLock);
+        FScopeLock BufferLock(UpdateLock.Get());
+        const int32 WriteBufferIndex = 1 - InstanceData->CurrentBufferIndex;
         if (InstanceData->MeshBuffers[WriteBufferIndex].bNeedsUpdate)
         {
-            // Instead of skipping, we could queue updates if needed
             UE_LOG(LogMeshManager, Warning, TEXT("Mesh buffer for ID %d is "
                                           "still being processed. Skipping update."), MeshID);
             return false;
@@ -193,24 +208,18 @@ bool UFMeshManager::UpdateMesh(
         // Store the transform immediately - this is lightweight
         InstanceData->MeshBuffers[WriteBufferIndex].Transform = Transform;
         
-        // Process mesh data asynchronously using a task graph
-        FThreadSafeBool* ProcessingComplete = new FThreadSafeBool(false);
+        TSharedPtr<std::atomic<bool>> ProcessingComplete = MakeShared<std::atomic<bool>>(false);
         InstanceData->MeshBuffers[WriteBufferIndex].ProcessingTaskComplete = ProcessingComplete;
+        InstanceData->MeshBuffers[WriteBufferIndex].bNeedsUpdate = true;
         
-        // Spawn the task to process the mesh data
+        // Spawn the task to process the mesh data (holds TSharedPtr to InstanceData so buffers stay alive)
         (new FAutoDeleteAsyncTask<FMeshProcessingWorker>(
             MeshData, 
             DataSize, 
-            &InstanceData->MeshBuffers[WriteBufferIndex].Vertices,
-            &InstanceData->MeshBuffers[WriteBufferIndex].Normals,
-            &InstanceData->MeshBuffers[WriteBufferIndex].Triangles,
-            this,
-            MeshID,
+            InstanceData,
+            WriteBufferIndex,
             ProcessingComplete
         ))->StartBackgroundTask();
-        
-        // Mark for update - the actual mesh will be updated once processing is complete
-        InstanceData->MeshBuffers[WriteBufferIndex].bNeedsUpdate = true;
     }
     
     return true;
@@ -218,30 +227,23 @@ bool UFMeshManager::UpdateMesh(
 
 void UFMeshManager::ClearAllMeshes()
 {
-    FScopeLock Lock(&MeshMapLock);
-    
-    // Destroy all procedural mesh components
-    for (auto& Pair : MeshComponents)
+    TMap<int32, UProceduralMeshComponent*> ComponentsToDestroy;
     {
-        if (Pair.Value)
+        FScopeLock Lock(&MeshMapLock);
+        ComponentsToDestroy = MoveTemp(MeshComponents);
+        MeshComponents.Empty();
+        MeshInstanceData.Empty();
+        MeshUpdateLocks.Empty();
+    }
+    
+    // Destroy procedural mesh components outside MeshMapLock (shared locks stay alive until holders exit)
+    for (auto& Pair : ComponentsToDestroy)
+    {
+        if (IsValid(Pair.Value))
         {
             Pair.Value->DestroyComponent();
         }
     }
-    
-    // Clean up all critical sections
-    for (auto& Pair : MeshUpdateLocks)
-    {
-        if (Pair.Value)
-        {
-            delete Pair.Value;
-        }
-    }
-    
-    // Clear the maps
-    MeshComponents.Empty();
-    MeshInstanceData.Empty();
-    MeshUpdateLocks.Empty();
     
     UE_LOG(LogMeshManager, Log, TEXT("MeshManager: Cleared all meshes"));
 }
@@ -323,10 +325,9 @@ void UFMeshManager::UpdateMeshesInternal()
             const int32 WriteBufferIndex = 1 - Instance->CurrentBufferIndex;
             if (Instance->MeshBuffers[WriteBufferIndex].bNeedsUpdate)
             {
-                // Check if async processing is complete
-                FThreadSafeBool* ProcessingComplete =
+                const TSharedPtr<std::atomic<bool>>& ProcessingComplete =
                     Instance->MeshBuffers[WriteBufferIndex].ProcessingTaskComplete;
-                if (ProcessingComplete && *ProcessingComplete)
+                if (ProcessingComplete.IsValid() && ProcessingComplete->load(std::memory_order_acquire))
                 {
                     MeshesToUpdate.Add(MeshID);
                 }
@@ -334,12 +335,12 @@ void UFMeshManager::UpdateMeshesInternal()
         }
     }
     
-    // Only process meshes that actually need updates
+    // Only process meshes that actually need updates (already on GameThread via FTimerManager)
     for (int32 MeshID : MeshesToUpdate)
     {
-        TSharedPtr<FMeshInstance> Instance = nullptr;
+        TSharedPtr<FMeshInstance> Instance;
         UProceduralMeshComponent* MeshComponent = nullptr;
-        FCriticalSection* UpdateLock = nullptr;
+        TSharedPtr<FCriticalSection> UpdateLock;
         
         {
             FScopeLock Lock(&MeshMapLock);
@@ -352,59 +353,42 @@ void UFMeshManager::UpdateMeshesInternal()
             }
         }
         
-        if (!Instance || !MeshComponent || !UpdateLock)
+        if (!Instance || !IsValid(MeshComponent) || !UpdateLock)
         {
             continue;
         }
         
         // Swap the buffers
+        int32 ActiveBufferIndex = 0;
         {
-            FScopeLock InstanceLock(UpdateLock);
+            FScopeLock InstanceLock(UpdateLock.Get());
             Instance->CurrentBufferIndex = 1 - Instance->CurrentBufferIndex;
-            
-            // Clean up the processing complete flag
-            delete Instance->MeshBuffers[Instance->CurrentBufferIndex].ProcessingTaskComplete;
-            Instance->MeshBuffers[Instance->CurrentBufferIndex].ProcessingTaskComplete = nullptr;
+            ActiveBufferIndex = Instance->CurrentBufferIndex;
+            Instance->MeshBuffers[ActiveBufferIndex].ProcessingTaskComplete.Reset();
         }
         
-        FMeshBufferData& ActiveBuffer = Instance->MeshBuffers[Instance->CurrentBufferIndex];
+        FMeshBufferData& ActiveBuffer = Instance->MeshBuffers[ActiveBufferIndex];
         
-        // Clear previous mesh section if not first mesh
         if (!Instance->bIsFirstMesh)
         {
             MeshComponent->ClearMeshSection(0);
         }
         
-        // Empty arrays for unused mesh components
-        TArray<FLinearColor> EmptyColors;
-        TArray<FProcMeshTangent> EmptyTangents;
+        MeshComponent->CreateMeshSection_LinearColor(
+            0,
+            ActiveBuffer.Vertices,
+            ActiveBuffer.Triangles,
+            ActiveBuffer.Normals,
+            ActiveBuffer.UVs,
+            TArray<FLinearColor>(),
+            TArray<FProcMeshTangent>(),
+            false
+        );
+        MeshComponent->SetWorldTransform(ActiveBuffer.Transform);
+        Instance->bIsFirstMesh = false;
         
-        // OPTIMIZATION: Use the AsyncTask to update the mesh on the game thread
-        // without blocking other operations
-        AsyncTask(ENamedThreads::GameThread,
-            [MeshComponent, ActiveBuffer, Instance]() mutable
         {
-            // Create mesh section
-            MeshComponent->CreateMeshSection_LinearColor(
-                0,
-                ActiveBuffer.Vertices,
-                ActiveBuffer.Triangles,
-                ActiveBuffer.Normals,
-                ActiveBuffer.UVs,
-                TArray<FLinearColor>(),
-                TArray<FProcMeshTangent>(),
-                false
-            );
-            
-            // Set transform
-            MeshComponent->SetWorldTransform(ActiveBuffer.Transform);
-            
-            Instance->bIsFirstMesh = false;
-        });
-        
-        // Mark buffer as processed
-        {
-            FScopeLock InstanceLock(UpdateLock);
+            FScopeLock InstanceLock(UpdateLock.Get());
             ActiveBuffer.bNeedsUpdate = false;
         }
     }
@@ -466,12 +450,19 @@ bool UFMeshManager::ProcessMeshData(const uint8* MeshData, uint32 DataSize,
         ));
     }
 
-    // Process indices - swap winding order for UE
-    for (uint32 i = 0; i < Header->IndexCount; i += 3)
+    // Process indices - swap winding order for UE, rejecting malformed / out-of-range triangles
+    const uint32 TriIndexCount = Header->IndexCount - (Header->IndexCount % 3);
+    for (uint32 i = 0; i < TriIndexCount; i += 3)
     {
-        OutTriangles.Add(Indices[i]);       // First vertex
-        OutTriangles.Add(Indices[i + 2]);   // Third vertex (swapped with second)
-        OutTriangles.Add(Indices[i + 1]);   // Second vertex (swapped with third)
+        const uint32 I0 = Indices[i];
+        const uint32 I1 = Indices[i + 2];
+        const uint32 I2 = Indices[i + 1];
+        if (I0 < Header->VertexCount && I1 < Header->VertexCount && I2 < Header->VertexCount)
+        {
+            OutTriangles.Add(static_cast<int32>(I0));
+            OutTriangles.Add(static_cast<int32>(I1));
+            OutTriangles.Add(static_cast<int32>(I2));
+        }
     }
 
     // Calculate vertex normals
@@ -551,12 +542,12 @@ int32 UFMeshManager::AddGlobalMeshInternal()
         NewInstance->bIsActive = true;
         
         // Create critical section for this mesh
-        FCriticalSection* NewLock = new FCriticalSection();
+        TSharedPtr<FCriticalSection> NewLock = MakeShared<FCriticalSection>();
         
         // Store everything
         MeshComponents.Add(MeshID, NewMeshComponent);
         MeshInstanceData.Add(MeshID, NewInstance);
-        MeshUpdateLocks.Add(MeshID, NewLock);
+        MeshUpdateLocks.Add(MeshID, MoveTemp(NewLock));
     }
 
     UE_LOG(LogMeshManager, Log, TEXT("MeshManager: "
@@ -569,9 +560,8 @@ bool UFMeshManager::RemoveGlobalMeshInternal(int32 MeshID)
     check(IsInGameThread());
     
     UProceduralMeshComponent* MeshComponent = nullptr;
-    FCriticalSection* LockToDelete = nullptr;
     
-    // Get the component and lock
+    // Get the component and drop map references (shared lock remains alive while any worker holds it)
     {
         FScopeLock Lock(&MeshMapLock);
         
@@ -583,7 +573,6 @@ bool UFMeshManager::RemoveGlobalMeshInternal(int32 MeshID)
         }
         
         MeshComponent = MeshComponents[MeshID];
-        LockToDelete = MeshUpdateLocks[MeshID];
         
         // Remove from the maps
         MeshComponents.Remove(MeshID);
@@ -592,15 +581,9 @@ bool UFMeshManager::RemoveGlobalMeshInternal(int32 MeshID)
     }
     
     // Destroy the procedural mesh component (must be done on game thread)
-    if (MeshComponent)
+    if (IsValid(MeshComponent))
     {
         MeshComponent->DestroyComponent();
-    }
-    
-    // Clean up the critical section
-    if (LockToDelete)
-    {
-        delete LockToDelete;
     }
     
     UE_LOG(LogMeshManager, Log, TEXT("MeshManager: "

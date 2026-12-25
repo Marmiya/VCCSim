@@ -18,9 +18,10 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Widgets/SCompoundWidget.h"
 #include "Widgets/SWidget.h"
 #include "Utils/PointCloudManager.h"
+
+class SButton;
 
 class VCCSIMEDITOR_API FVCCSimPanelPointCloud
 {
@@ -30,6 +31,7 @@ public:
 
     void Initialize();
     void Cleanup();
+    void OnMapChanged();
     TSharedRef<SWidget> CreatePointCloudPanel();
     void UpdateVisualization();
 
@@ -43,6 +45,7 @@ public:
 private:
     TSharedRef<SWidget> CreatePointCloudButtons();
     TSharedRef<SWidget> CreatePointCloudNormalControls();
+    void SyncVisualizeButtonStyle();
 
     FReply OnLoadPointCloudClicked();
     FReply OnTogglePointCloudVisualizationClicked();
@@ -51,14 +54,7 @@ private:
     void OnShowColorsChanged(ECheckBoxState NewState);
 
     TSharedPtr<FPointCloudManager> PointCloudMgr;
-
-    TSharedPtr<SButton> LoadPointCloudButton;
     TSharedPtr<SButton> VisualizePointCloudButton;
-    TSharedPtr<SCheckBox> ShowNormalsCheckBox;
-    TSharedPtr<SCheckBox> ShowColorsCheckBox;
-    TSharedPtr<STextBlock> PointCloudStatusText;
-    TSharedPtr<STextBlock> PointCloudColorStatusText;
-    TSharedPtr<STextBlock> PointCloudNormalStatusText;
 
     bool bShowNormals = false;
     bool bShowColors = false;

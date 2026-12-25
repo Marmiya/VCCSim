@@ -50,13 +50,13 @@ void AVCCSimPath::OnConstruction(const FTransform& Transform)
 
 void AVCCSimPath::DiscoverTraceIgnores()
 {
-	// Find all actors which has Tag IgnoreTrace.
+	ExcludedInTrace.Reset();
+	if (!GetWorld()) return;
+
+	// Find all actors which have Tag IgnoreTrace.
 	TArray<AActor*> FoundActors;
 	UGameplayStatics::GetAllActorsWithTag(GetWorld(), "IgnoreTrace", FoundActors);
-	for (AActor* Actor : FoundActors)
-	{
-		ExcludedInTrace.Add(Actor);
-	}
+	ExcludedInTrace.Append(FoundActors);
 }
 
 void AVCCSimPath::SnapAllPointsToGround()
@@ -99,14 +99,15 @@ void AVCCSimPath::ReverseSpline()
 		}
 		// Recreate the spline with the points in reverse order
 		Spline->ClearSplinePoints();
-		for (int32 i = SplinePoints.Num() - 1; i >= 0; i--)
+		const int32 NumPts = SplinePoints.Num();
+		for (int32 i = NumPts - 1; i >= 0; i--)
 		{
+			const int32 NewIdx = NumPts - 1 - i;
 			Spline->AddSplinePoint(SplinePoints[i].Position,
 				ESplineCoordinateSpace::World, false);
-			Spline->SetSplinePointType(i, SplinePoints[i].Type, false);
-			Spline->SetTangentAtSplinePoint(i, SplinePoints[i].ArriveTangent,
-				ESplineCoordinateSpace::World, false);
-			Spline->SetTangentAtSplinePoint(i, SplinePoints[i].LeaveTangent,
+			Spline->SetSplinePointType(NewIdx, SplinePoints[i].Type, false);
+			Spline->SetTangentsAtSplinePoint(NewIdx,
+				-SplinePoints[i].LeaveTangent, -SplinePoints[i].ArriveTangent,
 				ESplineCoordinateSpace::World, false);
 		}
 		Spline->UpdateSpline();
@@ -134,15 +135,20 @@ void AVCCSimPath::FlattenAllTangents()
 void AVCCSimPath::MovePivotToFirstPoint()
 {
 	NewSplinePointLocations.Empty();
+	const int32 NumPts = Spline ? Spline->GetNumberOfSplinePoints() : 0;
+	if (NumPts <= 0)
+	{
+		return;
+	}
 	// Save the locations of all points
-	for (int32 i = 0; i < Spline->GetNumberOfSplinePoints(); i++)
+	for (int32 i = 0; i < NumPts; i++)
 	{
 		NewSplinePointLocations.Add(i, Spline->GetLocationAtSplinePoint(i,
 			ESplineCoordinateSpace::World));
 	}
 	// Move the Actor to the First Point and Relocate All Points
 	SetActorLocation(NewSplinePointLocations[0]);
-	for (int32 i = 0; i < Spline->GetNumberOfSplinePoints(); i++)
+	for (int32 i = 0; i < NumPts; i++)
 	{
 		Spline->SetLocationAtSplinePoint(i, NewSplinePointLocations[i],
 			ESplineCoordinateSpace::World);
@@ -182,9 +188,13 @@ void AVCCSimPath::SetNewTrajectory(
         Spline->ClearSplinePoints(true);
         
         // Use AsyncTask to ensure we run on the game thread
-        AsyncTask(ENamedThreads::GameThread, [this]()
+        TWeakObjectPtr<AVCCSimPath> WeakThis(this);
+        AsyncTask(ENamedThreads::GameThread, [WeakThis]()
         {
-            ProcessPendingTrajectory();
+            if (AVCCSimPath* Self = WeakThis.Get())
+            {
+                Self->ProcessPendingTrajectory();
+            }
         });
     }
 }

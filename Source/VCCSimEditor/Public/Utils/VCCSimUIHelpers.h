@@ -72,7 +72,6 @@ public:
     static const FSlateBrush* GetPillNeutralBrush();
     static const FSlateBrush* GetPillAccentBrush();
     static const FSlateBrush* GetPillSuccessBrush();
-    static const FSlateBrush* GetPillAmberBrush();
     static const FSlateBrush* GetPillDisabledBrush();
 
     static const FButtonStyle& GetSecondaryButtonStyle();
@@ -81,8 +80,6 @@ public:
     static const FButtonStyle& GetDangerButtonStyle();
     static const FButtonStyle& GetGhostButtonStyle();
     static const FButtonStyle& GetChipButtonStyle();
-    static const FButtonStyle& GetTabActiveButtonStyle();
-    static const FButtonStyle& GetTabInactiveButtonStyle();
 
     // ============================================================================
     // LAYOUT & CONTAINER PRIMITIVES
@@ -110,12 +107,6 @@ public:
         TFunction<FText()> TextFn,
         TFunction<FLinearColor()> AccentColorFn);
 
-    /** Compact inline horizontal property row (AutoWidth label + FillWidth content). */
-    static TSharedRef<SWidget> CreatePropertyRow(
-        const FString& Label,
-        TSharedRef<SWidget> Content,
-        float MinLabelWidth = 0.f);
-
     /**
      * Vertical micro-field: subtle uppercase/muted label stacked above a full-width control.
      * Prevents horizontal clipping in 2- or 3-column grids even inside narrow docked sidebars.
@@ -130,11 +121,9 @@ public:
     // INPUT & ACTION WIDGETS
     // ============================================================================
 
-    /** Vertical micro-field wrapping a float SNumericEntryBox inside a clean recessed well. */
+    /** Vertical micro-field wrapping a float SNumericEntryBox bound directly to ActualVariable. */
     static TSharedRef<SWidget> CreateNumericFieldFloat(
         const FString& Label,
-        TSharedPtr<SNumericEntryBox<float>>& SpinBox,
-        TOptional<float>& Value,
         float& ActualVariable,
         float MinValue,
         float MaxValue,
@@ -144,11 +133,9 @@ public:
         TFunction<void(float)> OnCommitOrChange = nullptr,
         TFunction<bool()> IsEnabledFn = nullptr);
 
-    /** Vertical micro-field wrapping an int32 SNumericEntryBox inside a clean recessed well. */
+    /** Vertical micro-field wrapping an int32 SNumericEntryBox bound directly to ActualVariable. */
     static TSharedRef<SWidget> CreateNumericFieldInt(
         const FString& Label,
-        TSharedPtr<SNumericEntryBox<int32>>& SpinBox,
-        TOptional<int32>& Value,
         int32& ActualVariable,
         int32 MinValue,
         int32 MaxValue,

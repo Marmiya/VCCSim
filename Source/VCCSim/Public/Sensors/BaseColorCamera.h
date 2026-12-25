@@ -61,70 +61,7 @@ public:
     virtual ESensorType GetSensorType() const override { return ESensorType::BaseColorCamera; }
     virtual bool SupportsSSAA() const override { return true; }
 
-    const TArray<FColor>& GetCombinedData() const { return BaseColorData; }
-
 protected:
     virtual void InitializeRenderTargets() override;
     virtual void SetCaptureComponent() const override;
-
-    void ProcessBaseColorTexture(TFunction<void()> OnComplete);
-    void ProcessBaseColorTextureParam(TFunction<void(const TArray<FColor>&)> OnComplete);
-
-private:
-    TArray<FColor> BaseColorData;
-
-    template<typename CallbackType>
-    void ProcessBaseColorTextureTemplate(CallbackType&& Callback);
 };
-
-template<typename CallbackType>
-void UBaseColorCameraComponent::ProcessBaseColorTextureTemplate(CallbackType&& Callback)
-{
-    if (!RenderTarget)
-    {
-        UE_LOG(LogTemp, Error, TEXT("BaseColorRenderTarget is null!"));
-        return;
-    }
-
-    if (BaseColorData.Num() != Width * Height)
-    {
-        BaseColorData.SetNumUninitialized(Width * Height);
-    }
-
-    auto SharedCallback = MakeShared<std::decay_t<CallbackType>>(std::forward<CallbackType>(Callback));
-
-    UTextureRenderTarget2D* RT = RenderTarget;
-    const int32 SSAA = GetSSAAFactor();
-
-    ENQUEUE_RENDER_COMMAND(ReadBaseColorSurfaceCommand)(
-        [RT, DataPtr = &BaseColorData, CaptureWidth = Width, CaptureHeight = Height, SSAA,
-         SharedCallback](FRHICommandListImmediate& RHICmdList)
-        {
-            if (!RT) return;
-
-            FTextureRenderTargetResource* RTRes = RT->GetRenderTargetResource();
-            if (!RTRes) return;
-
-            FRHITexture* TextureRHI = RTRes->GetRenderTargetTexture();
-            if (!TextureRHI) return;
-
-            FRHIGPUTextureReadback Readback(TEXT("BaseColorCameraReadback"));
-            Readback.EnqueueCopy(RHICmdList, TextureRHI);
-            RHICmdList.BlockUntilGPUIdle();
-
-            int32 RowPitchInPixels;
-            void* MappedData = Readback.Lock(RowPitchInPixels);
-            if (MappedData)
-            {
-                UCameraBaseComponent::CopyOrDownsampleColorSRGB(
-                    MappedData, RowPitchInPixels, CaptureWidth, CaptureHeight, SSAA, *DataPtr);
-                Readback.Unlock();
-            }
-
-            if constexpr (std::is_invocable_v<std::decay_t<CallbackType>>)
-            { (*SharedCallback)(); }
-            else if constexpr (std::is_invocable_v<std::decay_t<CallbackType>, const TArray<FColor>&>)
-            { (*SharedCallback)(*DataPtr); }
-        }
-    );
-}

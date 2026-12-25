@@ -18,8 +18,9 @@
 DEFINE_LOG_CATEGORY_STATIC(LogSkyHDRICapture, Log, All);
 
 #include "Utils/SkyHDRICapture.h"
-#include "Sensors/DepthCamera.h"
 #include "Utils/ImageProcesser.h"
+#include "HAL/FileManager.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Engine/SceneCapture2D.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -29,8 +30,6 @@ DEFINE_LOG_CATEGORY_STATIC(LogSkyHDRICapture, Log, All);
 #include "EngineUtils.h"
 #include "TextureResource.h"
 #include "RenderingThread.h"
-#include "Async/Async.h"
-#include "Async/AsyncWork.h"
 
 namespace
 {
@@ -44,8 +43,9 @@ namespace
 
     FLinearColor SampleFaceBilinear(const FFaceData& Face, int32 FaceSize, float U, float V)
     {
-        const float Fx = FMath::Clamp(U, 0.0f, 1.0f) * (FaceSize - 1);
-        const float Fy = FMath::Clamp(V, 0.0f, 1.0f) * (FaceSize - 1);
+        const float MaxCoord = static_cast<float>(FaceSize - 1);
+        const float Fx = FMath::Clamp(U * FaceSize - 0.5f, 0.0f, MaxCoord);
+        const float Fy = FMath::Clamp(V * FaceSize - 0.5f, 0.0f, MaxCoord);
         const int32 X0 = FMath::FloorToInt(Fx);
         const int32 Y0 = FMath::FloorToInt(Fy);
         const int32 X1 = FMath::Min(X0 + 1, FaceSize - 1);
@@ -78,24 +78,28 @@ bool FSkyHDRICapture::CaptureSkyEquirect(
 
     const int32 W = FMath::Max(EquirectWidth, 2);
     const int32 H = W / 2;
+    FaceSize = FMath::Max(FaceSize, 2);
 
-    UTextureRenderTarget2D* RT = NewObject<UTextureRenderTarget2D>();
-    RT->InitCustomFormat(FaceSize, FaceSize, PF_FloatRGBA, true);
+    TStrongObjectPtr<UTextureRenderTarget2D> RT(NewObject<UTextureRenderTarget2D>());
     RT->RenderTargetFormat = RTF_RGBA16f;
     RT->bForceLinearGamma = true;
     RT->SRGB = false;
-    RT->UpdateResource();
+    RT->bAutoGenerateMips = false;
+    RT->InitCustomFormat(FaceSize, FaceSize, PF_FloatRGBA, true);
 
+    FActorSpawnParameters SpawnParams;
+    SpawnParams.ObjectFlags = RF_Transient;
     ASceneCapture2D* CaptureActor =
-        World->SpawnActor<ASceneCapture2D>(FVector(0.0f, 0.0f, 1000.0f), FRotator::ZeroRotator);
+        World->SpawnActor<ASceneCapture2D>(FVector(0.0f, 0.0f, 1000.0f), FRotator::ZeroRotator, SpawnParams);
     if (!CaptureActor)
     {
+        RT->ReleaseResource();
         UE_LOG(LogSkyHDRICapture, Error, TEXT("CaptureSkyEquirect: failed to spawn capture actor"));
         return false;
     }
 
     USceneCaptureComponent2D* Capture = CaptureActor->GetCaptureComponent2D();
-    Capture->TextureTarget = RT;
+    Capture->TextureTarget = RT.Get();
     Capture->CaptureSource = SCS_SceneColorHDR;
     Capture->FOVAngle = 90.0f;
     Capture->ProjectionType = ECameraProjectionMode::Perspective;
@@ -222,14 +226,21 @@ bool FSkyHDRICapture::CaptureSkyEquirect(
         }
     }
 
-    const FIntPoint Size(W, H);
-    Async(EAsyncExecution::ThreadPool,
-        [Equirect = MoveTemp(Equirect), Size, OutExrPath]()
-        {
-            FAsyncEXRSaveTask(Equirect, Size, OutExrPath).DoWork();
-        });
+    RT->ReleaseResource();
 
-    UE_LOG(LogSkyHDRICapture, Log,
-        TEXT("CaptureSkyEquirect: wrote %dx%d sky panorama to %s"), W, H, *OutExrPath);
-    return true;
+    const FIntPoint Size(W, H);
+    FAsyncEXRSaveTask(MoveTemp(Equirect), Size, OutExrPath).DoWork();
+
+    const bool bWritten = IFileManager::Get().FileSize(*OutExrPath) > 0;
+    if (bWritten)
+    {
+        UE_LOG(LogSkyHDRICapture, Log,
+            TEXT("CaptureSkyEquirect: wrote %dx%d sky panorama to %s"), W, H, *OutExrPath);
+    }
+    else
+    {
+        UE_LOG(LogSkyHDRICapture, Error,
+            TEXT("CaptureSkyEquirect: failed to write %s"), *OutExrPath);
+    }
+    return bWritten;
 }

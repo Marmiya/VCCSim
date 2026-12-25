@@ -39,22 +39,12 @@ TSharedRef<SWidget> FVCCSimPanelSceneAnalysis::CreateSceneAnalysisPanel()
             CreateLimitedRegionControls()
         ]
 
-        // Safe Distance & Height
+        // Safe Distance
         + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
         [
-            SNew(SHorizontalBox)
-            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
-            [
-                FVCCSimUIHelpers::CreateNumericFieldFloat(
-                    TEXT("Safe Distance"), SafeDistanceSpinBox, SafeDistanceValue, SafeDistance,
-                    0.f, 100000.f, 10.f)
-            ]
-            + SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(4.f, 0.f, 0.f, 0.f))
-            [
-                FVCCSimUIHelpers::CreateNumericFieldFloat(
-                    TEXT("Safe Height"), SafeHeightSpinBox, SafeHeightValue, SafeHeight,
-                    0.f, 100000.f, 5.f)
-            ]
+            FVCCSimUIHelpers::CreateNumericFieldFloat(
+                TEXT("Safe Distance (cm)"), SafeDistance,
+                0.f, 100000.f, 10.f)
         ]
 
         + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 8.f))
@@ -110,19 +100,17 @@ TSharedRef<SWidget> FVCCSimPanelSceneAnalysis::CreateSceneAnalysisPanel()
 
 TSharedRef<SWidget> FVCCSimPanelSceneAnalysis::CreateLimitedRegionControls()
 {
-    auto MakeBoundBox = [this](
-        TSharedPtr<SNumericEntryBox<float>>& SpinPtr,
-        TOptional<float>& ValOpt,
-        float& Var) -> TSharedRef<SWidget>
+    auto MakeBoundBox = [this](float& Var) -> TSharedRef<SWidget>
     {
         return FVCCSimUIHelpers::CreateWell(
-            SAssignNew(SpinPtr, SNumericEntryBox<float>)
+            SNew(SNumericEntryBox<float>)
             .AllowSpin(false)
             .MinDesiredValueWidth(40.f)
             .Font(FVCCSimUIHelpers::FontLabel())
             .IsEnabled_Lambda([this]() { return bUseLimited; })
-            .Value_Lambda([&ValOpt]() { return ValOpt; })
-            .OnValueChanged_Lambda([&ValOpt, &Var](float V) { Var = V; ValOpt = V; }),
+            .Value_Lambda([&Var]() { return TOptional<float>(Var); })
+            .OnValueChanged_Lambda([&Var](float V) { Var = V; })
+            .OnValueCommitted_Lambda([&Var](float V, ETextCommit::Type) { Var = V; }),
             FMargin(3.f, 1.f));
     };
 
@@ -174,16 +162,16 @@ TSharedRef<SWidget> FVCCSimPanelSceneAnalysis::CreateLimitedRegionControls()
         + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))
         [
             Row3(TEXT("Min"),
-                MakeBoundBox(LimitedMinXSpinBox, LimitedMinXValue, LimitedMinX),
-                MakeBoundBox(LimitedMinYSpinBox, LimitedMinYValue, LimitedMinY),
-                MakeBoundBox(LimitedMinZSpinBox, LimitedMinZValue, LimitedMinZ))
+                MakeBoundBox(LimitedMinX),
+                MakeBoundBox(LimitedMinY),
+                MakeBoundBox(LimitedMinZ))
         ]
         + SVerticalBox::Slot().AutoHeight()
         [
             Row3(TEXT("Max"),
-                MakeBoundBox(LimitedMaxXSpinBox, LimitedMaxXValue, LimitedMaxX),
-                MakeBoundBox(LimitedMaxYSpinBox, LimitedMaxYValue, LimitedMaxY),
-                MakeBoundBox(LimitedMaxZSpinBox, LimitedMaxZValue, LimitedMaxZ))
+                MakeBoundBox(LimitedMaxX),
+                MakeBoundBox(LimitedMaxY),
+                MakeBoundBox(LimitedMaxZ))
         ];
 }
 
@@ -238,8 +226,13 @@ TSharedRef<SWidget> FVCCSimPanelSceneAnalysis::CreateSceneOperationButtons()
                             Camera->CameraName = TEXT("CoverageCamera");
                             Camera->ComputeIntrinsics();
                             SceneAnalysisManager->RegisterCamera(Camera);
+                            bInitCoverage = false;
                         }
-                        bInitCoverage = false;
+                        else
+                        {
+                            FVCCSimUIHelpers::ShowNotification(
+                                TEXT("Selected FlashPawn has no RGBCameraComponent to register."), true);
+                        }
                     }
                     return FReply::Handled();
                 },
