@@ -89,7 +89,7 @@ FCaptureReuseManifest FCaptureReuseManifest::Load(const FString& InCapturesRoot)
             Entry.GtMaterialsOwner = ReadOwner(*GtMat);
         }
 
-        Manifest.Entries.Add(Pair.Key, Entry);
+        Manifest.Entries.Add(FString(*Pair.Key), Entry);
     }
 
     return Manifest;
